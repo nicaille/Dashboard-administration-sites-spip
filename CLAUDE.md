@@ -1871,6 +1871,72 @@ suffisait à la croire respectée — d'où `php_sans_commentaires()`, qui passe
 recherche de la forme collée `nom(` ne trouve plus rien. Il s'éprouve par
 mutation : retirer l'appel fait tomber deux vérifications.
 
+## Un texte qu'on fera relire ailleurs doit dire qu'il a été masqué
+
+`dashagent_serveur_fichier()` passe tout ce qu'il rend par
+`dashagent_masquer_texte()`, qui remplace la valeur de toute affectation dont le
+nom est parlant. Sur un `mes_options.php` c'est la raison d'être du filtre ; sur
+un `.htaccess` il est **presque toujours inerte**, les directives d'Apache
+n'ayant pas la forme d'une affectation PHP.
+
+Presque. Un `Redirect` vers une adresse portant des identifiants y tombe, et à
+juste titre. Or le `.htaccess` a ceci de particulier qu'on le lit **pour le faire
+relire ailleurs puis le redéployer** : un texte masqué recollé tel quel écrit
+`••••••••` à la place de ce que le masque protégeait, et rien dans le texte ne
+dit que la marque n'y était pas à l'origine.
+
+D'où la clef `masque` dans la réponse — le texte rendu diffère-t-il de celui du
+disque —, et la règle qui va avec : **l'avertissement voyage avec le texte**, pas
+seulement dans la page. Le bloc de comparaison le porte en tête, en commentaire,
+parce que c'est là qu'il sera lu.
+
+Le masque ne se retire pas pour autant : ce qu'il protège n'a rien à faire dans
+une conversation. On le signale, on ne le désarme pas.
+
+L'empreinte, elle, porte sur le **fichier entier du disque** et non sur ce qu'on
+en rend : la lecture est plafonnée à `_DASHAGENT_FICHIER_MAX` et le masque
+réécrit. C'est cette empreinte-là qui servira de précondition à une écriture, et
+une empreinte calculée sur le texte rendu n'y répondrait jamais.
+
+## Une native peut n'exister que sous un SAPI
+
+`apache_get_modules()` est une fonction de PHP, et elle n'existe que lorsque PHP
+est chargé **comme module d'Apache**. Sous FPM ou CGI — le cas de la plupart des
+mutualisés —, elle est absente, et l'appeler est fatal.
+
+Trois conséquences, et chacune a coûté un aller-retour :
+
+- **l'appel se garde par `function_exists()`**, et le résultat se distingue de
+  l'absence de modules : `modules_connus` à faux veut dire « on ne sait pas »,
+  là où une liste vide se lirait « aucun module chargé ». C'est la règle du
+  silence, appliquée à une capacité du serveur ;
+- **le contrôle de surface d'API ne peut pas la découvrir.** `$natives` vient de
+  `get_defined_functions()`, c'est-à-dire des fonctions du processus qui exécute
+  les tests, un `php` en ligne de commande : la fonction y est introuvable et se
+  fait accuser d'être hors contrat. Elle est donc nommée à la main dans
+  `$natives_absentes` — et, parce qu'autoriser un nom sans exiger son garde-fou
+  rouvrirait la porte, `tests/test_structure.php` vérifie que chaque appel d'une
+  de ces natives est bien sous `function_exists()`. Éprouvé par mutation :
+  remplacer la garde par `true` fait tomber le contrôle ;
+- **ce garde-fou a besoin de deux tamis, et pas du même.**
+  `php_sans_commentaires()` écarte aussi les **chaînes littérales** — à dessein,
+  pour qu'un nom simplement cité ne compte pas comme un appel. C'est donc lui qui
+  repère l'appel, et jamais lui qui peut trouver le `function_exists('nom')`,
+  dont tout l'intérêt est précisément dans la chaîne. Le premier jet cherchait les
+  deux dans le même texte et ne pouvait pas réussir.
+
+Et un piège de l'outillage, pour mémoire : `verifier()` ne prend que **deux**
+paramètres. Un troisième argument passé pour servir de détail est silencieusement
+ignoré par PHP — le voisinage en passait déjà un, sans effet. Le détail s'écrit
+par un `echo` après l'appel, comme le fait le reste du fichier.
+
+### Une variable de boucle ne s'appelle pas `$racine`
+
+`chemin_plugin()` lit `global $racine`. Une boucle de haut niveau écrite
+`foreach (… as $racine)` écrase donc la racine du dépôt pour **tous les appels
+qui suivent**, et le test tombe sur « Plugin introuvable : tourdecontrole » —
+message qui ne désigne pas le coupable et qui apparaît très loin de lui.
+
 ## Le serveur intégré de PHP n'est pas exempt d'opcache
 
 `php -S` tourne sous le SAPI **`cli-server`**, pas `cli` : c'est donc

@@ -952,13 +952,61 @@ dit('le secret partagé de l’agent ne s’affiche pas',
 
 // Fichiers de configuration.
 const fichiers = page.locator('[data-serveur-bloc="fichiers"] details');
-dit('trois fichiers proposés', (await fichiers.count()) === 3);
+dit('quatre fichiers proposés', (await fichiers.count()) === 4);
 const options = fichiers.filter({ hasText: 'mes_options' }).first();
 await options.locator('summary').click();
 await page.waitForTimeout(1500);
 const texteOptions = await options.innerText();
 dit('le contenu de mes_options.php s’affiche', /_DASHAGENT_ARCHIVES_HTTP/.test(texteOptions),
 	texteOptions.replace(/\s+/g, ' ').slice(0, 90));
+
+// Comparaison des deux htaccess. Ce qui se vérifie ici n'est pas qu'un bloc
+// s'affiche — il s'affiche même vide — mais que le texte assemblé porte bien
+// les deux fichiers *et* le contexte du serveur : sans ce dernier, la
+// comparaison se ferait à l'aveugle, et c'est précisément ce qui manquait.
+dit('résumé : le serveur web est nommé', /Serveur web/.test(resume),
+	(resume.match(/Serveur web[^\n]*/) || [''])[0]);
+
+const livre = fichiers.filter({ hasText: 'htaccess.txt' }).first();
+await livre.locator('summary').click();
+await page.waitForTimeout(1500);
+const texteLivre = await livre.innerText();
+dit('le htaccess.txt livré par SPIP s’affiche', /RewriteEngine/.test(texteLivre),
+	texteLivre.replace(/\s+/g, ' ').slice(0, 90));
+
+await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+await page.locator('[data-serveur-bloc="fichiers"] button').first().click();
+await page.waitForTimeout(3000);
+
+// Le presse-papiers d'abord ; à défaut, le champ de repli que le code propose
+// quand la copie automatique est refusée. Les deux chemins mènent au même texte.
+let copie = '';
+try {
+	copie = await page.evaluate(() => navigator.clipboard.readText());
+} catch (e) {
+	copie = '';
+}
+if (!copie) {
+	copie = await page.locator('[data-serveur-bloc="fichiers"] textarea').first()
+		.inputValue().catch(() => '');
+}
+
+dit('le bloc de comparaison porte le .htaccess en service',
+	/=+ \.htaccess en service/.test(copie), copie.slice(0, 80).replace(/\n/g, ' | '));
+dit('le bloc porte le htaccess.txt étiqueté de sa version de SPIP',
+	/=+ htaccess\.txt livré par SPIP \d+\.\d+/.test(copie),
+	(copie.match(/=+ htaccess\.txt[^\n]*/) || [''])[0]);
+dit('le bloc porte le contexte du serveur web', /# Serveur web : \S/.test(copie),
+	(copie.match(/# Serveur web :[^\n]*/) || [''])[0]);
+// Sous `php -S`, PHP n'est pas chargé comme module d'Apache : la liste des
+// modules doit donc être annoncée **inconnue**, et surtout pas vide — une liste
+// vide se lirait « aucun module chargé ». C'est le contrôle qui distingue les
+// deux, et il tomberait si on rendait un tableau vide.
+dit('les modules du serveur sont dits inconnus, non vides',
+	/# Modules du serveur : inconnus/.test(copie),
+	(copie.match(/# Modules du serveur :[^\n]*/) || [''])[0]);
+dit('le bloc contient bien les directives des deux fichiers',
+	/RewriteEngine/.test(copie), String(copie.length) + ' caractères');
 
 // phpinfo, dans son cadre isolé.
 await page.locator('[data-serveur-bloc="phpinfo"] summary').click();
