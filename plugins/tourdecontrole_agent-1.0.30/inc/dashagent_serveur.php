@@ -157,7 +157,41 @@ function dashagent_masquer_texte($texte) {
 /* -------------------------------------------------------------------------- */
 
 /**
- * Résumé de l'état du serveur : PHP, ses extensions, la base.
+ * Ce qu'on peut dire du serveur web, et ce qu'on ne peut pas.
+ *
+ * C'est ce qui décide de la syntaxe d'un `.htaccess`, et ça manquait : Apache
+ * 2.2 veut `Order`/`Allow`, 2.4 veut `Require`, et une directive adressée à un
+ * module absent fait une erreur 500 sur tout ce qui est sous le fichier. Qui
+ * compare deux `.htaccess` sans savoir ça compare à l'aveugle.
+ *
+ * **`apache_get_modules()` n'existe que sous mod_php.** Sous FPM ou CGI — le cas
+ * de la plupart des mutualisés —, PHP ne voit pas les modules du serveur. Rendre
+ * un tableau vide se lirait « aucun module chargé », ce qui est faux et bien
+ * pire qu'un aveu : d'où `modules_connus`, et la liste à `null` quand on ne sait
+ * pas. C'est la règle du silence, appliquée ici aussi.
+ *
+ * @return array
+ */
+function dashagent_serveur_apache() {
+	$logiciel = (string) ($_SERVER['SERVER_SOFTWARE'] ?? '');
+	$connus = function_exists('apache_get_modules');
+	$modules = null;
+
+	if ($connus) {
+		$modules = (array) @apache_get_modules();
+		sort($modules, SORT_NATURAL | SORT_FLAG_CASE);
+	}
+
+	return [
+		'logiciel'       => $logiciel,
+		'modules_connus' => $connus,
+		'modules'        => $modules,
+		'nb_modules'     => $connus ? count((array) $modules) : null,
+	];
+}
+
+/**
+ * Résumé de l'état du serveur : PHP, ses extensions, le serveur web, la base.
  *
  * @return array
  */
@@ -183,6 +217,7 @@ function dashagent_serveur_resume() {
 			'extensions'          => $extensions,
 			'nb_extensions'       => count($extensions),
 		],
+		'apache'  => dashagent_serveur_apache(),
 		'base'    => dashagent_serveur_base(),
 		'disque'  => [
 			'libre' => dashagent_espace_disque_libre(),
@@ -370,9 +405,32 @@ function dashagent_phpinfo_expurger($html) {
 function dashagent_serveur_fichiers_lisibles() {
 	return [
 		'htaccess'      => '.htaccess',
+		// Celui que SPIP livre, à côté de celui qui est en service. Le core le
+		// remplace à chaque mise à jour (`dashagent_core_remplacables()`) : il
+		// vaut donc toujours la version installée, là où `.htaccess` est figé
+		// depuis le dernier geste du webmestre. Toute la comparaison est là.
+		'htaccess_txt'  => 'htaccess.txt',
 		'mes_options'   => 'config/mes_options.php',
 		'mes_fonctions' => 'squelettes/mes_fonctions.php',
 	];
+}
+
+/**
+ * Les fichiers dont on rend l'empreinte, et eux seuls.
+ *
+ * Une empreinte sert ici à une chose : servir de précondition à une écriture
+ * — « on n'écrit que par-dessus ce qu'on a lu ». Seul `.htaccess` est candidat
+ * à être réécrit, les trois autres se lisent et c'est tout.
+ *
+ * Et il y a une raison de ne pas la donner partout : elle est calculée sur le
+ * contenu **non masqué**, ce qui en fait un oracle sur ce que le masque cache à
+ * qui sait deviner la valeur. Donner une empreinte de `config/mes_options.php`
+ * reviendrait à défaire une partie du masquage sans le dire.
+ *
+ * @return array Clés de `dashagent_serveur_fichiers_lisibles()`
+ */
+function dashagent_serveur_fichiers_empreintes() {
+	return ['htaccess'];
 }
 
 /**
@@ -402,6 +460,7 @@ function dashagent_serveur_fichier($args) {
 
 	$octets = (int) @filesize($chemin);
 	$contenu = (string) @file_get_contents($chemin, false, null, 0, _DASHAGENT_FICHIER_MAX);
+	$masque = dashagent_masquer_texte($contenu);
 
 	return [
 		'ok'       => true,
@@ -410,7 +469,26 @@ function dashagent_serveur_fichier($args) {
 		'octets'   => $octets,
 		'tronque'  => ($octets > _DASHAGENT_FICHIER_MAX),
 		'modifie'  => date('Y-m-d H:i:s', (int) @filemtime($chemin)),
-		'contenu'  => dashagent_masquer_texte($contenu),
+		'contenu'  => $masque,
+		// L'empreinte porte sur le fichier **entier** du disque, pas sur ce
+		// qu'on en rend : la lecture est plafonnée et le masque réécrit. C'est
+		// cette empreinte-là qui servira de précondition à une écriture — « on
+		// n'écrit que par-dessus ce qu'on a lu » —, et une empreinte calculée
+		// sur le texte rendu n'y répondrait jamais.
+		//
+		// Et elle ne se donne pas pour tous les fichiers : une empreinte du
+		// contenu **non masqué** est un oracle sur ce que le masque protège, à
+		// qui sait deviner. Elle n'est donc rendue que là où elle sert.
+		'sha256'   => in_array($clef, dashagent_serveur_fichiers_empreintes(), true)
+			? (string) @hash_file('sha256', $chemin)
+			: '',
+		// Et il faut dire quand le masque a mordu. Sur un `.htaccess` il est
+		// presque toujours inerte, ses directives n'ayant pas la forme d'une
+		// affectation PHP — presque : un `Redirect` vers une adresse portant des
+		// identifiants y tombe, à juste titre. Mais un texte masqué qu'on fait
+		// relire puis qu'on redéploie casse ce que le masque protégeait, et rien
+		// dans le texte ne dit que la marque n'y était pas à l'origine.
+		'masque'   => ($masque !== $contenu),
 	];
 }
 

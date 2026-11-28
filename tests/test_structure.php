@@ -1091,7 +1091,20 @@ foreach ($plugins as $plugin) {
 	}
 }
 
-$natives   = array_flip(get_defined_functions()['internal']);
+/**
+ * Fonctions de PHP que ce contrôle ne peut pas découvrir tout seul.
+ *
+ * `$natives` vient de `get_defined_functions()`, c'est-à-dire des fonctions
+ * définies **dans le processus qui exécute ce test** — un `php` en ligne de
+ * commande. Or `apache_get_modules()` n'existe que lorsque PHP est chargé comme
+ * module d'Apache : elle est parfaitement native, et introuvable ici.
+ *
+ * Elle est donc nommée à la main, et l'appelant doit de toute façon la garder
+ * par `function_exists()`, ce que `dashagent_serveur_apache()` fait.
+ */
+$natives_absentes = ['apache_get_modules'];
+
+$natives   = array_flip(get_defined_functions()['internal']) + array_flip($natives_absentes);
 $structures = array_flip(['if', 'for', 'foreach', 'while', 'switch', 'catch', 'return', 'echo',
 	'array', 'isset', 'unset', 'empty', 'list', 'print', 'exit', 'die', 'include', 'require',
 	'include_once', 'require_once', 'elseif', 'fn', 'match', 'and', 'or', 'xor', 'clone', 'yield', 'use']);
@@ -1108,6 +1121,54 @@ foreach ($appels as $nom => $ou) {
 verifier(count($appels) . ' appels de fonction analysés, aucun hors contrat', !$inconnues);
 foreach ($inconnues as $nom => $ou) {
 	echo "         fonction non déclarée au contrat : $nom() dans $ou\n";
+}
+
+// Les natives nommées à la main n'existent que sous certains SAPI : les
+// autoriser au contrat sans exiger leur garde-fou reviendrait à ouvrir la porte
+// à un appel fatal sous FPM. Le contrôle s'éprouve par mutation — retirer le
+// `function_exists()` de dashagent_serveur_apache() doit le faire échouer.
+$sans_garde = [];
+$nb_gardes = 0;
+// Surtout pas `$racine` comme variable de boucle : `chemin_plugin()` lit
+// `global $racine`, et l'écraser ici casse tous les appels qui suivent — pour un
+// « Plugin introuvable » qui ne désigne pas le coupable.
+foreach ([chemin_plugin('tourdecontrole'), chemin_plugin('tourdecontrole_agent')] as $ou_plugin) {
+	foreach (fichiers($ou_plugin, ['php']) as $fichier) {
+		$source = file_get_contents($fichier);
+		// Deux tamis, et ils ne peuvent pas être le même. `php_sans_commentaires()`
+		// retire aussi les **chaînes littérales** — à dessein, pour qu'un nom
+		// simplement cité ne compte pas comme un appel. C'est donc lui qui sert à
+		// repérer l'appel, et pas lui qui peut trouver le `function_exists('nom')`,
+		// dont tout l'intérêt est dans la chaîne. D'où un second passage qui
+		// n'écarte que les remarques.
+		$appel_code = php_sans_commentaires($source);
+		$avec_chaines = '';
+		foreach (token_get_all($source) as $jeton) {
+			if (is_array($jeton)) {
+				if (in_array($jeton[0], [T_COMMENT, T_DOC_COMMENT], true)) {
+					continue;
+				}
+				$avec_chaines .= $jeton[1] . ' ';
+			} else {
+				$avec_chaines .= $jeton . ' ';
+			}
+		}
+
+		foreach ($natives_absentes as $nom) {
+			if (!preg_match('/\b' . preg_quote($nom, '/') . '\s*\(/', $appel_code)) {
+				continue;
+			}
+			$nb_gardes++;
+			if (!preg_match('/function_exists\s*\(\s*[\'"]' . preg_quote($nom, '/') . '[\'"]/', $avec_chaines)) {
+				$sans_garde[] = $nom . '() dans ' . basename($fichier);
+			}
+		}
+	}
+}
+verifier($nb_gardes . ' appel(s) de native propre à un SAPI, chacun sous function_exists()',
+	$nb_gardes >= 1 && !$sans_garde);
+foreach ($sans_garde as $ou) {
+	echo "         appel sans garde-fou : $ou\n";
 }
 
 // Le diagnostic affiché à l’utilisateur doit couvrir la même surface.

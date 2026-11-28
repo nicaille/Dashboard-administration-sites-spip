@@ -1043,9 +1043,29 @@ $GLOBALS['dashagent_config_test'] = [];
 echo "\n== Fichiers consultables ==\n";
 
 $lisibles = dashagent_serveur_fichiers_lisibles();
-verifier('trois fichiers, et trois seulement', count($lisibles) === 3, implode(', ', $lisibles));
+// La liste est nommée plutôt que comptée : un décompte laisse passer un
+// remplacement, et c'est l'identité de ce qu'on accepte de rendre qui compte.
+// Chaque ajout ici élargit ce qu'on peut lire d'un site géré, donc il se décide.
+$attendus = ['.htaccess', 'htaccess.txt', 'config/mes_options.php', 'squelettes/mes_fonctions.php'];
+$vus = array_values($lisibles);
+sort($vus);
+sort($attendus);
+verifier('quatre fichiers, et ceux-là seulement', $vus === $attendus, implode(', ', $lisibles));
 verifier('config/connect.php n’en fait pas partie',
 	!in_array('config/connect.php', $lisibles, true));
+
+// L'empreinte est calculée sur le contenu **non masqué** : c'est donc un oracle
+// sur ce que le masque cache, à qui sait deviner la valeur. Elle ne se donne que
+// là où elle sert, c'est-à-dire pour le seul fichier candidat à une réécriture.
+$empreintes = dashagent_serveur_fichiers_empreintes();
+verifier('une seule empreinte offerte, celle du .htaccess',
+	$empreintes === ['htaccess']);
+foreach ($empreintes as $clef) {
+	verifier('le fichier à empreinte est bien consultable : ' . $clef,
+		isset($lisibles[$clef]));
+}
+verifier('mes_options.php ne porte pas d’empreinte',
+	!in_array('mes_options', $empreintes, true));
 foreach (['../config/connect.php', '/etc/passwd', 'connect', ''] as $fabrique) {
 	$reponse = dashagent_serveur_fichier(['fichier' => $fabrique]);
 	verifier('chemin refusé : ' . ($fabrique ?: '(vide)'), $reponse['ok'] === false);

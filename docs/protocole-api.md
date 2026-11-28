@@ -421,6 +421,22 @@ Sans argument. Respectivement : l'état de PHP et de la base ; le `phpinfo()` du
 site en HTML, réduit au corps et expurgé ; l'inventaire des tables avec leur
 cardinalité et, quand le moteur le dit, leur poids.
 
+`serveur_resume` porte en plus, **depuis l'agent 1.0.30**, une clef `apache` :
+
+| Clef | Sens |
+|---|---|
+| `logiciel` | `SERVER_SOFTWARE`, ou la chaîne vide |
+| `modules_connus` | PHP peut-il lister les modules du serveur |
+| `modules` | la liste triée, ou `null` quand elle n'est pas connue |
+| `nb_modules` | leur nombre, ou `null` |
+
+**`modules` à `null` ne veut pas dire « aucun module ».** `apache_get_modules()`
+n'existe que lorsque PHP est chargé comme module d'Apache : sous FPM ou CGI, le
+cas de la plupart des mutualisés, elle est absente. Rendre un tableau vide se
+lirait « rien de chargé », ce qui serait faux — d'où `modules_connus`, qu'il faut
+consulter avant la liste. Un agent antérieur à la 1.0.30 n'envoie pas `apache`
+du tout, et ce silence vaut « on ne sait pas ».
+
 ### `serveur_table`
 
 Arguments : `table` (obligatoire), `debut`, `lot` (200 au plus), `tri`, `sens`
@@ -437,12 +453,28 @@ masquée est refusé.
 
 ### `serveur_fichier`
 
-Argument : `fichier`, parmi `htaccess`, `mes_options`, `mes_fonctions`. Une
-liste fermée, pas un chemin : autrement l'opération deviendrait une lecture
-arbitraire du disque, `config/connect.php` compris.
+Argument : `fichier`, parmi `htaccess`, `htaccess_txt`, `mes_options`,
+`mes_fonctions`. Une liste fermée, pas un chemin : autrement l'opération
+deviendrait une lecture arbitraire du disque, `config/connect.php` compris.
+`htaccess_txt` demande l'agent **1.0.30** ou plus.
 
 Le contenu est rendu expurgé : la valeur de toute affectation dont le nom
 désigne un identifiant est remplacée, le nom restant lisible.
+
+Deux clefs accompagnent le contenu depuis la 1.0.30 :
+
+- **`masque`** dit si le texte rendu diffère de celui du disque. Sur un
+  `.htaccess` le filtre est presque toujours inerte — les directives d'Apache
+  n'ont pas la forme d'une affectation — mais un `Redirect` vers une adresse
+  portant des identifiants y tombe. La distinction compte parce que ce fichier
+  se lit **pour être relu ailleurs puis redéployé** : un texte masqué recollé
+  tel quel écrirait la marque à la place de ce qu'elle protégeait ;
+- **`sha256`** porte sur le fichier **entier du disque**, pas sur ce qui est
+  rendu — la lecture est plafonnée et le masque réécrit. Elle est destinée à
+  servir de précondition à une écriture, et n'est donnée **que pour `htaccess`**
+  (`dashagent_serveur_fichiers_empreintes()`). Pour les autres elle vaut la
+  chaîne vide : une empreinte du contenu non masqué est un oracle sur ce que le
+  masque cache, à qui sait deviner la valeur.
 
 Ces cinq opérations relèvent de l'autorisation `op_serveur`, refusée par défaut.
 Voir `docs/securite.md` pour ce qu'elles exposent et ce qui reste malgré tout

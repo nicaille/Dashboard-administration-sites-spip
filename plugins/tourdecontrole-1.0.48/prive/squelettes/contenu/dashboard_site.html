@@ -505,7 +505,9 @@
 
 		[(#AUTORISER{operer,dashboard_site,#ID_DASHBOARD_SITE})
 		<section id="panneau-serveur" role="tabpanel" aria-labelledby="onglet-serveur"
-		         data-dashboard-serveur="[(#URL_ACTION_AUTEUR{dashboard_serveur,#ID_DASHBOARD_SITE})]">
+		         data-dashboard-serveur="[(#URL_ACTION_AUTEUR{dashboard_serveur,#ID_DASHBOARD_SITE})]"
+		         data-dashboard-spip="[(#VERSION_SPIP|attribut_html)]"
+		         data-dashboard-url="[(#URL_SITE|attribut_html)]">
 			<p class="explication"><:dashboard:explication_serveur:></p>
 
 			<div class="dashboard-serveur-sections">
@@ -790,6 +792,10 @@
 
 	var gabarit = panneau.getAttribute('data-dashboard-serveur');
 	var charge = false;
+	// Le résumé est retenu pour le bloc de comparaison des htaccess : c'est lui
+	// qui porte la version d'Apache et ses modules, et une comparaison faite
+	// sans eux se fait à l'aveugle.
+	var resumeServeur = null;
 
 	function url(operation, parametres) {
 		var adresse = gabarit + '&operation=' + encodeURIComponent(operation);
@@ -861,6 +867,7 @@
 			['Temps d’exécution', d.php.max_execution_time + ' s'],
 			['Envoi de fichiers', d.php.upload_max_filesize + ' / ' + d.php.post_max_size],
 			['Cache d’opcodes', d.php.opcache ? 'actif' : 'inactif'],
+			['Serveur web', d.apache ? (d.apache.logiciel || 'non communiqué') : null],
 			['Base de données', (d.base.moteur || '?') + ' ' + (d.base.version || '')],
 			['Poids de la base', octets(d.base.octets) + ' — ' + d.base.nb_tables + ' tables'],
 			['Espace disque libre', octets(d.disque.libre)]
@@ -880,6 +887,30 @@
 			liste.appendChild(document.createTextNode(' '));
 		});
 		cible.appendChild(liste);
+
+		// Les modules du serveur web, quand PHP peut les voir. Un agent d'avant
+		// la 1.0.30 n'envoie rien : on se tait, plutôt que d'annoncer « aucun ».
+		if (d.apache) {
+			var titreMod = document.createElement('p');
+			titreMod.className = 'explication';
+			if (!d.apache.modules_connus) {
+				titreMod.textContent = 'Modules du serveur web : inconnus — PHP n’est pas chargé'
+					+ ' comme module d’Apache (FPM ou CGI), il ne peut donc pas les lister.';
+				cible.appendChild(titreMod);
+			} else {
+				titreMod.textContent = d.apache.nb_modules + ' modules du serveur web chargés';
+				cible.appendChild(titreMod);
+				var listeMod = document.createElement('p');
+				listeMod.className = 'dashboard-serveur-extensions';
+				(d.apache.modules || []).forEach(function (nom) {
+					var code = document.createElement('code');
+					code.textContent = nom;
+					listeMod.appendChild(code);
+					listeMod.appendChild(document.createTextNode(' '));
+				});
+				cible.appendChild(listeMod);
+			}
+		}
 	}
 
 	/* --- explorateur de tables --- */
@@ -1111,10 +1142,136 @@
 		cible.appendChild(pagination);
 	}
 
+	/* --- comparaison des deux htaccess ---
+	   Le `.htaccess` en service est figé depuis le dernier geste du webmestre ;
+	   le `htaccess.txt` est remplacé par chaque mise à jour de core, donc il
+	   suit la version installée. Les mettre côte à côte, avec le contexte du
+	   serveur, est tout ce dont on a besoin pour décider quoi garder — et c'est
+	   un humain qui décide, le parc n'en juge pas. */
+	function ligneContexte() {
+		var lignes = [];
+		var url = panneau.getAttribute('data-dashboard-url');
+		var spip = panneau.getAttribute('data-dashboard-spip');
+		if (url) { lignes.push('# Site : ' + url); }
+		lignes.push('# SPIP : ' + (spip || 'version inconnue'));
+		if (resumeServeur && resumeServeur.php) {
+			lignes.push('# PHP : ' + resumeServeur.php.version + ' (' + resumeServeur.php.sapi + ')');
+		}
+		// Trois états, et il ne faut pas les confondre : un résumé qui n'a pas
+		// répondu n'est pas un agent trop ancien, et annoncer l'un pour l'autre
+		// serait un diagnostic inventé — plus coûteux qu'un aveu d'ignorance.
+		if (!resumeServeur) {
+			lignes.push('# Serveur web : non lu, le résumé du site n’a pas répondu');
+		} else if (!resumeServeur.apache) {
+			lignes.push('# Serveur web : inconnu, l’agent du site est antérieur à la version 1.0.30');
+		} else {
+			lignes.push('# Serveur web : ' + (resumeServeur.apache.logiciel || 'non communiqué'));
+			lignes.push('# Modules du serveur : ' + (resumeServeur.apache.modules_connus
+				? (resumeServeur.apache.modules || []).join(', ')
+				: 'inconnus, PHP n’est pas chargé comme module d’Apache'));
+		}
+		return lignes;
+	}
+
+	function blocComparaison(enService, livre) {
+		var spip = panneau.getAttribute('data-dashboard-spip') || 'version inconnue';
+		var lignes = ligneContexte();
+
+		// L'avertissement voyage **avec** le texte, pas seulement dans la page :
+		// ce bloc est fait pour être collé ailleurs, et c'est là qu'il faut que
+		// la marque se voie. Un texte masqué redéployé tel quel casse ce que le
+		// masque protégeait.
+		if ((enService && enService.masque) || (livre && livre.masque)) {
+			lignes.push('#');
+			lignes.push('# ATTENTION : des valeurs ont été masquées ci-dessous (••••••••).');
+			lignes.push('# Le texte ne doit pas être redéployé tel quel sans les rétablir.');
+		}
+
+		lignes.push('');
+		lignes.push('===== .htaccess en service' + (enService && enService.existe && enService.modifie
+			? ', modifié le ' + enService.modifie : '') + ' =====');
+		lignes.push(enService && enService.existe ? enService.contenu : '(ce fichier n’existe pas sur le site)');
+		lignes.push('');
+		lignes.push('===== htaccess.txt livré par SPIP ' + spip + ' =====');
+		lignes.push(livre && livre.existe ? livre.contenu : '(ce fichier n’existe pas sur le site)');
+
+		return lignes.join('\n');
+	}
+
+	function offrirTexte(cible, texte) {
+		// `navigator.clipboard` exige un contexte sûr : sur un espace privé en
+		// http il n'existe pas. On retombe alors sur un champ sélectionné, que
+		// l'on copie au clavier — dégradé, jamais muet.
+		var zone = document.createElement('textarea');
+		zone.className = 'dashboard-serveur-source';
+		zone.rows = 12;
+		zone.readOnly = true;
+		zone.value = texte;
+
+		function montrer(message, classe) {
+			var p = document.createElement('p');
+			p.className = classe;
+			p.textContent = message;
+			cible.appendChild(p);
+		}
+
+		if (navigator.clipboard && navigator.clipboard.writeText) {
+			navigator.clipboard.writeText(texte).then(function () {
+				montrer('Les deux fichiers et le contexte du serveur sont dans le presse-papiers.', 'explication');
+			}).catch(function () {
+				montrer('La copie automatique a été refusée : le texte est ci-dessous.', 'explication');
+				cible.appendChild(zone);
+				zone.select();
+			});
+			return;
+		}
+
+		montrer('Le texte est ci-dessous, sélectionné.', 'explication');
+		cible.appendChild(zone);
+		zone.select();
+	}
+
+	function rendreComparaison(cible) {
+		var bouton = document.createElement('button');
+		bouton.type = 'button';
+		bouton.className = 'btn btn_secondaire';
+		bouton.textContent = 'Copier les deux htaccess et le contexte du serveur';
+		cible.appendChild(bouton);
+
+		var compte = document.createElement('div');
+		cible.appendChild(compte);
+
+		bouton.addEventListener('click', function () {
+			compte.innerHTML = '';
+			bouton.disabled = true;
+			attendre(compte);
+			Promise.all([
+				demander('serveur_fichier', { fichier: 'htaccess' }),
+				demander('serveur_fichier', { fichier: 'htaccess_txt' })
+			]).then(function (reponses) {
+				compte.innerHTML = '';
+				bouton.disabled = false;
+				if (!reponses[0].ok || !reponses[1].ok) {
+					echouer(compte, reponses[0].message || reponses[1].message
+						|| 'Le site n’a pas rendu les deux fichiers. Un agent antérieur à la'
+						+ ' version 1.0.30 ne sait pas lire htaccess.txt.');
+					return;
+				}
+				offrirTexte(compte, blocComparaison(reponses[0], reponses[1]));
+			}).catch(function () {
+				compte.innerHTML = '';
+				bouton.disabled = false;
+				echouer(compte);
+			});
+		});
+	}
+
 	/* --- fichiers de configuration --- */
 	function rendreFichiers(cible) {
 		cible.innerHTML = '';
+		rendreComparaison(cible);
 		[['htaccess', '.htaccess'],
+		 ['htaccess_txt', 'htaccess.txt (livré par SPIP)'],
 		 ['mes_options', 'config/mes_options.php'],
 		 ['mes_fonctions', 'squelettes/mes_fonctions.php']].forEach(function (f) {
 			var details = document.createElement('details');
@@ -1144,6 +1301,13 @@
 					meta.textContent = octets(r.octets) + ', modifié le ' + r.modifie
 						+ (r.tronque ? ' — affichage tronqué' : '');
 					corps.appendChild(meta);
+					if (r.masque) {
+						var marque = document.createElement('p');
+						marque.className = 'reponse_formulaire reponse_formulaire_erreur';
+						marque.textContent = 'Des valeurs ont été masquées (••••••••) : ce texte'
+							+ ' n’est pas celui du disque et ne doit pas être redéployé tel quel.';
+						corps.appendChild(marque);
+					}
 					var pre = document.createElement('pre');
 					pre.className = 'dashboard-serveur-source';
 					pre.textContent = r.contenu;
@@ -1191,6 +1355,7 @@
 		attendre(bloc('resume'));
 		demander('serveur_resume', {}).then(function (r) {
 			if (!r.ok) { echouer(bloc('resume'), r.message); return; }
+			resumeServeur = r;
 			rendreResume(bloc('resume'), r);
 		}).catch(function () { echouer(bloc('resume')); });
 

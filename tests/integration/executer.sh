@@ -64,7 +64,15 @@ fi
 # relancer, et certains environnements n'autorisent pas un démon lancé depuis
 # un script. Dans ce cas, démarrez-le vous-même avant :
 #   cd <site> && php -d opcache.revalidate_freq=0 -S 127.0.0.1:<port> -t <site>
-if curl -s --noproxy '*' -o /dev/null --max-time 2 "$BASE/spip.php"; then
+#
+# La détection exige un **200**, et non le seul succès de `curl` : son code de
+# sortie vaut zéro dès qu'une réponse HTTP arrive, 503 comprise. Un parcours
+# interrompu laisse ses travailleurs `php -S` en écoute sur une racine qui a
+# disparu ; ils servent alors une page « Site en travaux », étaient pris pour un
+# serveur vivant, et le parcours suivant partait s'installer dans le vide — sans
+# que rien, dans son journal, ne désigne la cause. « Présente ne veut pas dire
+# valide », appliqué à un port.
+if [ "$(curl -s --noproxy '*' -o /dev/null --max-time 2 -w '%{http_code}' "$BASE/spip.php")" = "200" ]; then
 	echo "== Serveur déjà en écoute sur $BASE"
 else
 	echo "== Démarrage du serveur sur $BASE"
