@@ -732,6 +732,36 @@ function php_sans_commentaires($code) {
 }
 
 /**
+ * Le code d'un fichier PHP, remarques retirées et chaînes gardées.
+ *
+ * Le second des deux tamis, et il ne peut pas être le premier.
+ * `php_sans_commentaires()` écarte les chaînes littérales à dessein, pour qu'un
+ * nom simplement cité ne compte pas comme un appel. Tout ce qui se cherche
+ * *dans* une chaîne lui échappe donc par construction : le `function_exists('…')`
+ * qui garde une native, et la clef d'un tableau — `$rapport['plugins_perdus']`.
+ * Trois garde-fous écrits sur le mauvais tamis n'ont pas pu réussir, et ils ont
+ * échoué sur du code juste.
+ *
+ * @param string $code
+ * @return string
+ */
+function php_sans_remarques($code) {
+	$garde = '';
+	foreach (token_get_all($code) as $jeton) {
+		if (is_array($jeton)) {
+			if (in_array($jeton[0], [T_COMMENT, T_DOC_COMMENT], true)) {
+				continue;
+			}
+			$garde .= $jeton[1] . ' ';
+		} else {
+			$garde .= $jeton . ' ';
+		}
+	}
+
+	return $garde;
+}
+
+/**
  * Le corps d'une fonction PHP, accolades comprises.
  *
  * `token_get_all()` plutôt qu'une expression régulière : une accolade peut
@@ -999,7 +1029,7 @@ $api_spip = [
 	'lire_metas', 'plugin_installes_meta', 'affdate_heure', 'affdate_jourcourt',
 	'sous_repertoire', 'spip_unlink', 'spip_version_compare', 'session_get',
 	'auth_synchroniser_distant',
-	'liste_plugin_actifs', 'ecrire_plugin_actifs',
+	'liste_plugin_actifs', 'ecrire_plugin_actifs', 'plugin_version_compatible',
 	// formulaires CVT sur objet
 	'formulaires_editer_objet_charger', 'formulaires_editer_objet_verifier',
 	'formulaires_editer_objet_traiter',
@@ -1142,17 +1172,7 @@ foreach ([chemin_plugin('tourdecontrole'), chemin_plugin('tourdecontrole_agent')
 		// dont tout l'intérêt est dans la chaîne. D'où un second passage qui
 		// n'écarte que les remarques.
 		$appel_code = php_sans_commentaires($source);
-		$avec_chaines = '';
-		foreach (token_get_all($source) as $jeton) {
-			if (is_array($jeton)) {
-				if (in_array($jeton[0], [T_COMMENT, T_DOC_COMMENT], true)) {
-					continue;
-				}
-				$avec_chaines .= $jeton[1] . ' ';
-			} else {
-				$avec_chaines .= $jeton . ' ';
-			}
-		}
+		$avec_chaines = php_sans_remarques($source);
 
 		foreach ($natives_absentes as $nom) {
 			if (!preg_match('/\b' . preg_quote($nom, '/') . '\s*\(/', $appel_code)) {
@@ -1216,6 +1236,7 @@ $fournisseur = [
 	'spip_version_compare' => 'inc/plugin',
 	'liste_plugin_actifs'  => 'plugins/installer',
 	'ecrire_plugin_actifs' => 'inc/plugin',
+	'plugin_version_compatible' => 'inc/plugin',
 	'objet_inserer'        => 'action/editer_objet',
 	'objet_modifier'       => 'action/editer_objet',
 	'objet_instituer'      => 'action/editer_objet',
@@ -1741,6 +1762,124 @@ foreach ($sources_agent as $fichier) {
    de ce contrôle l'accusait — un garde-fou trop large accuse du code juste, et
    on finit par le désarmer. */
 verifier('les deux conclusions de mise à jour de plugin existent encore', $chemins_maj === 2);
+
+/* Une mise à jour qui désactive un plugin qui en dépend ne se répare pas en
+   le recochant, et c'est ce qui rend ces trois contrôles nécessaires. Mesuré
+   sur un SPIP réel : un plugin qui déclare `necessite X [a;b]` est désactivé
+   par SPIP dès que X sort de l'intervalle, SVP ne refuse rien, le dossier
+   reste sur le disque, et l'opération s'annonce réussie. Le webmestre voit
+   alors un plugin éteint qu'aucune case ne rallume.
+
+   1. **Le refus se décide avant d'agir**, et il se lève explicitement. Un
+      préflight qui ne regarderait pas les dépendants laisserait partir
+      l'opération qui casse, sur tout un parc. */
+$avec_preflight = 0;
+foreach ($sources_agent as $fichier) {
+	$source = (string) file_get_contents($fichier);
+	$corps = corps_de_fonction($source, 'dashagent_svp_preflight');
+	if ($corps === '') {
+		continue;
+	}
+	$avec_preflight++;
+	$appels = php_sans_commentaires('<' . '?php ' . $corps);
+	verifier(
+		'dashagent_svp_preflight() consulte les dépendants que la cible casserait',
+		(bool) preg_match('/(?<![\w$])dashagent_dependants_casses\s*\(/', $appels)
+	);
+	/* Et le forçage reste possible : un refus qu'on ne peut pas lever
+	   transformerait le garde-fou en impasse, là où le webmestre doit pouvoir
+	   décider en connaissance de cause. La clef se cherche dans le corps non
+	   commenté, sinon l'expliquer suffirait à la croire présente. */
+	verifier(
+		'dashagent_svp_preflight() laisse une sortie par le forçage',
+		strpos(php_sans_remarques('<' . '?php ' . $corps), 'forcer') !== false
+	);
+}
+verifier('le préflight visé existe encore', $avec_preflight === 1);
+
+/* 2. **L'intervalle se fait juger par le core.** `plugin_version_compatible()`
+      est l'unique lecteur de cette grammaire dans SPIP, bornes ouvertes et
+      versions candidates comprises. En réécrire une copie serait la faute déjà
+      payée sur les statuts de chantier — un vocabulaire recopié finit par
+      diverger de celui du moteur, et les contrôles passent au vert en
+      n'éprouvant que la croyance de leur auteur. */
+$avec_casses = 0;
+foreach ($sources_agent as $fichier) {
+	$source = (string) file_get_contents($fichier);
+	$corps = corps_de_fonction($source, 'dashagent_dependants_casses');
+	if ($corps === '') {
+		continue;
+	}
+	$avec_casses++;
+	$appels = php_sans_commentaires('<' . '?php ' . $corps);
+	verifier(
+		'dashagent_dependants_casses() fait juger l’intervalle par le core',
+		(bool) preg_match('/(?<![\w$])plugin_version_compatible\s*\(/', $appels)
+	);
+}
+verifier('la lecture des dépendants existe encore', $avec_casses === 1);
+
+/* 3. **Le verdict se constate sur ce que SPIP a retenu**, et pas sur la
+      différence avant/après que mesure `dashagent_apres_maj()`. Le banc l'a
+      montré : SVP désactive le dépendant dès sa propre action, donc bien avant
+      que cette fonction ne relève son « avant ». Les deux comptes valaient 87,
+      la différence était vide, et l'opération s'annonçait réussie en ayant
+      perdu un plugin. Ce qui le sait est `plugin_attente`, que SPIP écrit avec
+      son motif — *le succès se constate sur l'inventaire, pas sur la réponse*.
+
+      Et symétriquement, **« repris » doit vouloir dire « revenu »** : déclarer
+      un dossier n'active rien, c'est SPIP qui arbitre, et il refuse tout
+      plugin dont la condition de désactivation tient toujours. Annoncer la
+      reprise sur la seule tentative ferait lire à la tour un rattrapage qui
+      n'a pas eu lieu. */
+$avec_verdict = 0;
+foreach ($sources_agent as $fichier) {
+	$source = (string) file_get_contents($fichier);
+	$corps = corps_de_fonction($source, 'dashagent_svp_conclure');
+	if ($corps === '') {
+		continue;
+	}
+	$avec_verdict++;
+	$appels = php_sans_commentaires('<' . '?php ' . $corps);
+	verifier(
+		'dashagent_svp_conclure() compte les plugins que SPIP a mis en attente',
+		strpos(php_sans_remarques('<' . '?php ' . $corps), 'plugins_perdus') !== false
+	);
+}
+verifier('la conclusion SVP existe encore', $avec_verdict === 1);
+
+$avec_repris = 0;
+foreach ($sources_agent as $fichier) {
+	$source = (string) file_get_contents($fichier);
+	$corps = corps_de_fonction($source, 'dashagent_apres_maj');
+	if ($corps === '') {
+		continue;
+	}
+	$avec_repris++;
+	$appels = php_sans_commentaires('<' . '?php ' . $corps);
+	/* L'ordre compte : la liste des repris se calcule **après** le recalcul,
+	   seule position d'où elle puisse connaître ce que SPIP a gardé. Écrite
+	   avant, elle ne porterait que la tentative — et c'est exactement la faute
+	   que le banc a trouvée. */
+	// Les deux positions se mesurent sur **le même texte**, sans quoi la
+	// comparaison ne veut rien dire : les deux tamis ne rendent pas la même
+	// chaîne. Et ce doit être celui qui garde les chaînes, `plugins_repris`
+	// n'existant que comme clef de tableau. Premier jet : un décalage lu sur
+	// un tamis, l'autre sur le second.
+	$chaines = php_sans_remarques('<' . '?php ' . $corps);
+	$recalcul = preg_match('/(?<![\w$])ecrire_plugin_actifs\s*\(/', $chaines, $m, PREG_OFFSET_CAPTURE)
+		? $m[0][1] : -1;
+	$repris = strpos($chaines, 'plugins_repris');
+	verifier(
+		'dashagent_apres_maj() ne dit « repris » qu’après l’arbitrage de SPIP',
+		$recalcul >= 0 && $repris !== false && $repris > $recalcul
+	);
+	verifier(
+		'et le dit en recoupant la liste des actifs d’après',
+		(bool) preg_match('/(?<![\w$])array_intersect\s*\(/', $appels)
+	);
+}
+verifier('le ménage d’après mise à jour existe encore', $avec_repris === 1);
 
 echo "\n== Clefs de langue référencées ==\n";
 

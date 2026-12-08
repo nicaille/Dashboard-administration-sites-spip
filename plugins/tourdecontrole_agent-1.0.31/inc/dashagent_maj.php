@@ -945,6 +945,14 @@ function dashagent_apres_maj($dossiers = []) {
 	// Revalider les plugins fait relire leurs `paquet.xml` au core, dont les
 	// noms peuvent porter du balisage multilingue : il les passe donc aux
 	// filtres de texte, que l'amorçage d'une action ne charge pas.
+	//
+	// `dashagent_filtres_textes()` vit dans `inc/dashagent`, et ce fichier ne
+	// l'incluait pas : il ne marchait que parce que `action/dashagent.php` le
+	// charge dès sa première ligne. Tout appelant qui n'est pas cette action —
+	// une tâche de fond, un outil, un banc d'essai — tombait sur un fatal **dans
+	// la fonction qui déclare les dossiers**, donc sans déclarer aucun dossier.
+	// Un fichier inclut ce qu'il appelle.
+	include_spip('inc/dashagent');
 	$rapport['filtres_textes'] = dashagent_filtres_textes();
 
 	// Relire les metas **avant** le recalcul, et ce n'est pas une précaution de
@@ -961,11 +969,30 @@ function dashagent_apres_maj($dossiers = []) {
 	include_spip('inc/meta');
 	lire_metas();
 
-	// « ajoute » avec une liste vide revalide depuis le disque les plugins déjà
-	// actifs, et rien d'autre : c'est le recalcul sûr après remplacement de
-	// fichiers. Surtout pas « raz », qui prend la liste telle qu'on la fournit
-	// et désactiverait tous les plugins du répertoire plugins/ — dont celui-ci.
+	// Compter **avant**, parce que c'est le seul moyen de savoir après coup si
+	// l'opération a coûté un plugin. Un décompte qui baisse est un échec, quoi
+	// qu'il soit advenu du plugin visé.
+	$avant = unserialize((string) ($GLOBALS['meta']['plugin'] ?? '')) ?: [];
+	$rapport['actifs_avant'] = count($avant);
+
+	// Réconcilier la liste entière avec le disque, et reprendre ce que SPIP
+	// avait mis en attente. L'appelant a pu nommer le dossier du plugin qu'il
+	// vient de remplacer ; il ne connaît pas ceux que SVP a déplacés dans son
+	// sillage, ni ce qu'une mise à jour antérieure avait laissé en plan.
 	include_spip('inc/plugin');
+	$reconcilie = dashagent_plugins_reconcilier();
+	$rapport['plugins_repares']      = array_keys($reconcilie['declare']);
+	$rapport['plugins_introuvables'] = $reconcilie['introuvables'];
+	$tentes = $reconcilie['attente'];
+
+	// La déclaration de l'appelant l'emporte : c'est lui qui vient de toucher
+	// au disque, et il sait pour quel préfixe.
+	$dossiers = (array) $dossiers + $reconcilie['declare'];
+
+	// « ajoute » revalide depuis le disque les plugins déjà actifs, plus ce
+	// qu'on lui nomme, et rien d'autre. Surtout pas « raz », qui prend la liste
+	// telle qu'on la fournit et désactiverait tous les plugins du répertoire
+	// plugins/ — dont celui-ci.
 	$rapport['plugins_recalcules'] = dashagent_apres_maj_etape(
 		$rapport,
 		'plugins_recalcules',
@@ -974,6 +1001,23 @@ function dashagent_apres_maj($dossiers = []) {
 			ecrire_plugin_actifs($dossiers, false, 'ajoute');
 		}
 	);
+
+	// Et constater : ce que SPIP a gardé, et ce qu'il a refusé de garder. Le
+	// diagnostic est déjà écrit par le seul qui le connaisse, on le relit.
+	lire_metas();
+	$apres = unserialize((string) ($GLOBALS['meta']['plugin'] ?? '')) ?: [];
+	$rapport['actifs_apres']   = count($apres);
+	$rapport['plugins_perdus'] = dashagent_plugins_perdus();
+	$rapport['plugins_sortis'] = array_values(array_diff(array_keys($avant), array_keys($apres)));
+
+	// **Repris veut dire revenu**, pas « tenté ». Declarer un dossier n'active
+	// rien : c'est SPIP qui arbitre, et il refuse tout plugin dont la condition
+	// de desactivation tient toujours -- un plafond `necessite` viole en est
+	// l'exemple meme. Annoncer la reprise sur la seule tentative ferait lire a
+	// la tour un rattrapage qui n'a pas eu lieu, et ce qui reste desactive se
+	// lit alors dans `plugins_perdus`, qui porte le motif de SPIP.
+	$rapport['plugins_repris'] = array_values(array_intersect($tentes, array_keys($apres)));
+	$rapport['plugins_en_echec'] = array_values(array_diff($tentes, array_keys($apres)));
 
 	// Et aller constater après coup, parce que la fenêtre ne se ferme pas d'un
 	// seul coup : une visite tombée **pendant** le recalcul écrit l'alerte sur
@@ -1069,4 +1113,216 @@ function dashagent_apres_maj_etape(&$rapport, $nom, $fonction, $faire) {
 	}
 
 	return true;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Plugins tombés d'une mise à jour                                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Ce dossier de plugin existe-t-il encore ?
+ *
+ * Deux racines, parce que la meta mêle les deux : `plugins/` pour ce qui est
+ * installé, `plugins-dist/` pour ce que SPIP livre. Et les **fournitures**
+ * (`procure:`) ne désignent aucun dossier — ce sont des capacités déclarées,
+ * pas des fichiers : les chercher sur le disque les déclarerait toutes perdues.
+ *
+ * @param string $dossier Chemin relatif tel que la meta le retient
+ * @return bool
+ */
+function dashagent_plugin_dossier_present($dossier) {
+	$dossier = (string) $dossier;
+	if ($dossier === '' || strpos($dossier, 'procure:') !== false) {
+		return true;
+	}
+
+	return @is_dir(_DIR_PLUGINS . $dossier)
+		|| (defined('_DIR_PLUGINS_DIST') && @is_dir(_DIR_PLUGINS_DIST . $dossier));
+}
+
+/**
+ * Les plugins qu'il faut redéclarer à SPIP, et pourquoi.
+ *
+ * Deux populations, et une seule façon de les traiter :
+ *
+ * - **un plugin actif dont le dossier a disparu.** C'est le défaut du dossier
+ *   versionné : SVP remplace `auto/<prefixe>/v<ancienne>` par la nouvelle et
+ *   efface l'ancienne, et la meta désigne alors un dossier qui n'existe plus.
+ *   Le recalcul qui suit l'écarterait ;
+ * - **un plugin en attente** (`plugin_attente`), que SPIP n'a pas pu activer
+ *   la dernière fois — faute d'une dépendance, par exemple. Si la cause a
+ *   disparu depuis, il doit revenir.
+ *
+ * On les déclare, et **c'est SPIP qui arbitre** : `ecrire_plugin_actifs()`
+ * refuse ce qui ne peut pas l'être, et son refus est consigné dans
+ * `plugin_erreur_activation`. Tenter est donc sans risque et auto-vérifié —
+ * bien plus sûr que de décider nous-mêmes qui mérite de revenir.
+ *
+ * Le dossier se demande **au disque**, jamais à la meta : celle-ci est
+ * précisément ce qui est faux au moment où l'on en a besoin.
+ *
+ * Et cette fonction ne **répare** que : elle ne rend jamais un préfixe que ni
+ * la liste des actifs ni l'attente ne mentionnait. Un plugin que le webmestre a
+ * désactivé exprès reste désactivé.
+ *
+ * @return array{declare: array, introuvables: array, attente: array}
+ */
+function dashagent_plugins_reconcilier() {
+	include_spip('inc/meta');
+
+	$actifs  = unserialize((string) ($GLOBALS['meta']['plugin'] ?? '')) ?: [];
+	$attente = unserialize((string) ($GLOBALS['meta']['plugin_attente'] ?? '')) ?: [];
+
+	$declare = [];
+	$introuvables = [];
+	$repris = [];
+
+	foreach ((array) $actifs as $prefixe => $info) {
+		if (!is_string($prefixe) || !is_array($info)) {
+			continue;
+		}
+		$dossier = (string) ($info['dir'] ?? '');
+		if (dashagent_plugin_dossier_present($dossier)) {
+			continue;
+		}
+		$trouve = dashagent_dossier_du_prefixe($prefixe);
+		if ($trouve !== '') {
+			$declare[$prefixe] = $trouve;
+		} else {
+			$introuvables[] = $prefixe . ' => ' . $dossier;
+		}
+	}
+
+	foreach ((array) $attente as $prefixe => $info) {
+		if (!is_string($prefixe) || isset($declare[$prefixe])) {
+			continue;
+		}
+		$dossier = is_array($info) ? (string) ($info['dir'] ?? '') : '';
+		// Le dossier de l'attente peut avoir bougé lui aussi : le disque
+		// l'emporte, et on ne retient l'entrée de la meta qu'à défaut.
+		$trouve = dashagent_dossier_du_prefixe($prefixe);
+		if ($trouve === '' && $dossier !== '' && dashagent_plugin_dossier_present($dossier)) {
+			$trouve = $dossier;
+		}
+		if ($trouve !== '') {
+			$declare[$prefixe] = $trouve;
+			$repris[] = $prefixe;
+		}
+	}
+
+	return ['declare' => $declare, 'introuvables' => $introuvables, 'attente' => $repris];
+}
+
+/**
+ * Ce que SPIP dit des plugins qu'il n'a pas pu garder actifs.
+ *
+ * Le diagnostic est déjà écrit, et par le seul qui le connaisse : SPIP range
+ * dans `plugin_attente` ce qu'il n'a pas pu activer, et dans
+ * `plugin_erreur_activation` la raison, indexée par **chemin** là où l'attente
+ * l'est par préfixe. On recoupe les deux.
+ *
+ * Exemple relevé sur un SPIP réel, un plugin dont la dépendance venait de
+ * passer au-delà du plafond qu'il déclare :
+ *
+ *     plugins/auto/zzzdep/v1.0.0 → « Nécessite le plugin ZZZBASE en version ≤ 1.0.0. »
+ *
+ * Ce texte vient du `paquet.xml` d'un plugin, donc d'un site géré : il voyage
+ * **inerte**, balises retirées et caractères de contrôle neutralisés, et la
+ * liste est bornée — elle traverse une colonne puis une page.
+ *
+ * @param int $maximum Nombre d'entrées rendues au plus
+ * @return array Liste de `{prefixe, dossier, raison}`
+ */
+function dashagent_plugins_perdus($maximum = 20) {
+	include_spip('inc/meta');
+
+	$attente = unserialize((string) ($GLOBALS['meta']['plugin_attente'] ?? '')) ?: [];
+	$erreurs = unserialize((string) ($GLOBALS['meta']['plugin_erreur_activation'] ?? '')) ?: [];
+
+	$par_chemin = [];
+	foreach ((array) $erreurs as $chemin => $messages) {
+		$textes = [];
+		foreach ((array) $messages as $message) {
+			if (is_string($message)) {
+				$textes[] = $message;
+			}
+		}
+		$par_chemin[dashagent_plugins_chemin_court((string) $chemin)] = implode(' ', $textes);
+	}
+
+	$perdus = [];
+	foreach ((array) $attente as $prefixe => $info) {
+		if (!is_string($prefixe) || count($perdus) >= (int) $maximum) {
+			continue;
+		}
+		$dossier = is_array($info) ? (string) ($info['dir'] ?? '') : '';
+		$court = dashagent_plugins_chemin_court(_DIR_PLUGINS . $dossier);
+		$perdus[] = [
+			'prefixe' => dashagent_plugins_inerte($prefixe, 60),
+			'dossier' => dashagent_plugins_inerte($dossier, 160),
+			'raison'  => dashagent_plugins_inerte((string) ($par_chemin[$court] ?? ''), 300),
+		];
+	}
+
+	return $perdus;
+}
+
+/**
+ * Un chemin ramené à la racine du site.
+ *
+ * Le chemin absolu de l'hébergement n'apprendrait rien de plus et bavarderait
+ * sur l'arborescence d'en face — la même règle que `dashagent_exception_message()`.
+ *
+ * @param string $chemin
+ * @return string
+ */
+function dashagent_plugins_chemin_court($chemin) {
+	$chemin = (string) $chemin;
+	foreach ([_ROOT_RACINE ?? '', defined('_ROOT_CWD') ? _ROOT_CWD : ''] as $racine) {
+		$racine = (string) $racine;
+		if ($racine !== '' && strpos($chemin, $racine) === 0) {
+			$chemin = substr($chemin, strlen($racine));
+		}
+	}
+
+	return ltrim($chemin, '/');
+}
+
+/**
+ * Ce qui vient d'un site géré ne voyage ni balisé ni sur plusieurs lignes.
+ *
+ * Un retour à la ligne fabriquerait une fausse entrée dans la liste, et les
+ * entités ne sont pas décodées : les remettre reviendrait à refabriquer du
+ * balisage après l'avoir retiré.
+ *
+ * @param string $texte
+ * @param int $maximum
+ * @return string
+ */
+function dashagent_plugins_inerte($texte, $maximum) {
+	$texte = strip_tags((string) $texte);
+
+	// SPIP compose lui-même ses intervalles de version en HTML : son message
+	// de dépendance porte `&ge;` et `&le;`. Les laisser passer les ferait
+	// relire en clair sur la page du parc, où le champ est échappé — un
+	// « &amp;le; » que personne ne lit. On les rend donc, et **eux seuls** :
+	// une liste fermée de deux signes mathématiques, qui ne peuvent pas ouvrir
+	// de balise. Décoder les entités en général reviendrait à refabriquer le
+	// balisage qu'on vient de retirer, ce que le dépôt s'interdit partout.
+	$texte = str_replace(['&ge;', '&le;'], ['≥', '≤'], $texte);
+
+	// Sans le `u`, et c'est voulu : la classe ne nomme que des octets ASCII,
+	// que `preg` retire aussi bien d'une chaîne mal encodée. Avec le `u`, la
+	// fonction rendrait `null` sur un message qui n'est pas de l'UTF-8 valide
+	// — et l'on perdrait le motif entier au lieu d'un caractère.
+	$texte = (string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', $texte);
+	$texte = trim((string) preg_replace('/\s+/', ' ', $texte));
+
+	// La coupe se fait sur un caractère et non sur un octet : un message
+	// français atteint le plafond en pleine lettre accentuée, et `substr()`
+	// rendrait un demi-caractère. Repli à l'octet quand la chaîne n'est pas de
+	// l'UTF-8 valide, `preg` ne rendant alors rien.
+	$coupe = preg_replace('/^(.{0,' . (int) $maximum . '}).*$/us', '$1', $texte);
+
+	return $coupe === null ? substr($texte, 0, (int) $maximum) : $coupe;
 }
