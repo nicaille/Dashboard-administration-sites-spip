@@ -493,6 +493,27 @@ function dashagent_svp_preflight($args) {
 		] + $etat;
 	}
 
+	// Regarder **avant** d'agir qui cette montée casserait. Le refus se lève
+	// avec `forcer`, comme celui du verrou : le webmestre qui sait ce qu'il fait
+	// ne doit pas être bloqué, mais il doit l'avoir voulu.
+	$casses = dashagent_dependants_casses($prefixe, $cible);
+	$etat['dependants_casses'] = $casses;
+	if ($casses && empty($args['forcer'])) {
+		$noms = [];
+		foreach ($casses as $c) {
+			$noms[] = $c['prefixe'] . ' (exige ' . $c['intervalle'] . ')';
+		}
+
+		return [
+			'ok' => false,
+			'raison' => 'dependants',
+			'erreur' => 'Monter ' . $prefixe . ' en ' . $cible
+				. ' désactiverait ' . count($casses) . ' plugin(s) qui en dépendent : '
+				. implode(', ', array_slice($noms, 0, 5))
+				. ' — et cela ne se répare pas en les recochant',
+		] + $etat;
+	}
+
 	$plan = dashagent_svp_planifier((int) $paquet['id_paquet']);
 
 	return [
@@ -502,6 +523,96 @@ function dashagent_svp_preflight($args) {
 		'actions' => $plan['actions'],
 		'nombre'  => count($plan['todo']),
 	] + $etat;
+}
+
+/**
+ * Quels plugins actifs cette montée de version casserait.
+ *
+ * C'est le défaut que le banc d'essai a reproduit, et il n'a rien à voir avec
+ * les dossiers : un plugin qui déclare `necessite <X> [1.0.0;1.0.0]` est
+ * **désactivé par SPIP** dès que X dépasse ce plafond. Mesuré sur un SPIP
+ * réel — total des plugins actifs de 88 à 87, le dossier du dépendant toujours
+ * sur le disque, et son refus écrit par SPIP :
+ *
+ *     « Nécessite le plugin ZZZBASE en version ≤ 1.0.0. »
+ *
+ * Deux raisons d'en faire un **refus** et non un avertissement :
+ *
+ * - **ça ne se défait pas en recochant.** Éprouvé : la réactivation échoue avec
+ *   la même erreur tant que la dépendance n'est pas redescendue ou le dépendant
+ *   monté. Rien, dans l'opération, n'est réversible d'un clic ;
+ * - SVP, lui, ne refuse pas : son planificateur produit l'action et la joue.
+ *   Personne d'autre que nous ne regarde avant.
+ *
+ * L'intervalle n'est pas relu par nous : `plugin_version_compatible()` est la
+ * fonction du core qui en décide, et c'est elle qui tranchera aussi au moment
+ * de l'activation. Réécrire sa lecture des bornes serait recopier un vocabulaire
+ * qu'il détient — la faute déjà payée sur les statuts de chantier.
+ *
+ * Le `necessite` se lit dans le `paquet.xml` **du disque**, pas dans les tables
+ * de SVP : c'est ce que SPIP lira lui aussi, et ça vaut même quand le catalogue
+ * est périmé.
+ *
+ * @param string $prefixe Plugin qu'on s'apprête à monter
+ * @param string $version_cible Version visée, dénormalisée
+ * @return array Liste de `{prefixe, intervalle, dossier}`
+ */
+function dashagent_dependants_casses($prefixe, $version_cible) {
+	include_spip('inc/plugin');
+	include_spip('inc/meta');
+
+	$prefixe = strtoupper(trim((string) $prefixe));
+	$version_cible = (string) $version_cible;
+	if ($prefixe === '' || $version_cible === '' || !function_exists('plugin_version_compatible')) {
+		return [];
+	}
+
+	$actifs = unserialize((string) ($GLOBALS['meta']['plugin'] ?? '')) ?: [];
+	$casses = [];
+
+	foreach ((array) $actifs as $autre => $info) {
+		if (!is_string($autre) || $autre === $prefixe || !is_array($info)) {
+			continue;
+		}
+		$dossier = (string) ($info['dir'] ?? '');
+		if ($dossier === '' || strpos($dossier, 'procure:') !== false) {
+			continue;
+		}
+		$xml = '';
+		foreach ([_DIR_PLUGINS, defined('_DIR_PLUGINS_DIST') ? _DIR_PLUGINS_DIST : ''] as $racine) {
+			if ($racine !== '' && @is_file($racine . $dossier . '/paquet.xml')) {
+				$xml = (string) @file_get_contents($racine . $dossier . '/paquet.xml');
+				break;
+			}
+		}
+		if ($xml === '') {
+			continue;
+		}
+		if (!preg_match_all('/<necessite\\b[^>]*>/i', $xml, $balises)) {
+			continue;
+		}
+		foreach ($balises[0] as $balise) {
+			if (!preg_match('/\\bnom\s*=\s*"([^"]*)"/i', $balise, $nom)
+				|| strtoupper(trim($nom[1])) !== $prefixe
+			) {
+				continue;
+			}
+			$intervalle = '';
+			if (preg_match('/\\bcompatibilite\s*=\s*"([^"]*)"/i', $balise, $c)) {
+				$intervalle = trim($c[1]);
+			}
+			if ($intervalle === '' || plugin_version_compatible($intervalle, $version_cible)) {
+				continue;
+			}
+			$casses[] = [
+				'prefixe'    => $autre,
+				'intervalle' => $intervalle,
+				'dossier'    => $dossier,
+			];
+		}
+	}
+
+	return $casses;
 }
 
 /**
@@ -766,6 +877,44 @@ function dashagent_svp_conclure($actionneur, $args) {
 
 	$post = dashagent_apres_maj($declare);
 	$actionneur->nettoyer_actions();
+
+	// Un plugin désactivé est un échec, quoi qu'il soit advenu du plugin visé :
+	// le site a perdu une fonction, et l'annoncer réussi reviendrait à afficher
+	// l'état d'avant en se croyant à jour.
+	//
+	// **Le constat ne peut pas se réduire à la différence avant/après mesurée
+	// par `dashagent_apres_maj()`**, et le banc l'a montré : SVP désactive le
+	// dépendant dès sa propre action, donc bien avant que cette fonction ne
+	// relève son « avant ». Les deux comptes valaient 87, la différence était
+	// vide, et l'opération s'annonçait réussie en ayant perdu un plugin.
+	//
+	// Ce qui le sait est SPIP lui-même, qui range le préfixe dans
+	// `plugin_attente` avec son motif : c'est la règle du dépôt — *le succès se
+	// constate sur l'inventaire, pas sur la réponse*. On prend donc l'union des
+	// deux sources, et on retire ce qui est revenu.
+	$perdus = [];
+	$motifs = [];
+	foreach ((array) ($post['plugins_perdus'] ?? []) as $perdu) {
+		$sorti = (string) ($perdu['prefixe'] ?? '');
+		if ($sorti === '') {
+			continue;
+		}
+		$perdus[] = $sorti;
+		$motifs[$sorti] = $sorti . ' : '
+			. (string) ($perdu['raison'] ?? 'raison non précisée par SPIP');
+	}
+	$sortis = array_values(array_diff(
+		array_unique(array_merge($perdus, (array) ($post['plugins_sortis'] ?? []))),
+		(array) ($post['plugins_repris'] ?? [])
+	));
+	if ($sortis) {
+		$detail = [];
+		foreach ($sortis as $sorti) {
+			$detail[] = $motifs[$sorti] ?? $sorti;
+		}
+		$erreurs[] = count($sortis) . ' plugin(s) désactivé(s) par cette mise à jour — '
+			. implode(' ; ', array_slice($detail, 0, 5));
+	}
 
 	include_spip('inc/meta');
 	lire_metas();

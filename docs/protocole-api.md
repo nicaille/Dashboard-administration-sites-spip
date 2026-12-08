@@ -319,9 +319,17 @@ version cible, la liste des actions prévues (dépendances comprises), et l'éta
 du verrou de SVP.
 
 En cas de refus, `raison` dit lequel : `svp_absent`, `paquet_inconnu`,
-`maj_inconnue`, `dependances`, `verrou`, `dir_auto`. Le tableau de bord s'en
-sert pour décider s'il peut se rabattre sur le déploiement d'archive — il ne le
-fait que pour `svp_absent` et `paquet_inconnu`.
+`maj_inconnue`, `dependances`, `dependants`, `verrou`, `dir_auto`. Le tableau de
+bord s'en sert pour décider s'il peut se rabattre sur le déploiement d'archive —
+il ne le fait que pour `svp_absent` et `paquet_inconnu`.
+
+**`dependants`, depuis l'agent 1.0.31**, est le refus qui protège les plugins
+*déjà installés* : la cible sortirait de l'intervalle `necessite` que l'un d'eux
+déclare, et SPIP le désactiverait. SVP, lui, ne regarde que les dépendances du
+paquet qu'on lui désigne. La réponse porte alors `dependants_casses`, une liste
+de `prefixe`, `intervalle` et `dossier` lue dans les `paquet.xml` **du disque**.
+L'argument `forcer` lève le refus ; le tableau de bord ne l'envoie pas, par le
+même choix que pour le saut de branche de SPIP — signalé, jamais proposé.
 
 ### `plugin_svp_preparer`
 
@@ -335,6 +343,24 @@ Argument : `prefixe`. Joue **une** action de la file et rend la main.
 `termine` dit s'il en reste. À la dernière, l'agent actualise l'inventaire de
 SVP, purge les caches, recalcule la liste des plugins et retourne
 `version_apres` et `dossier`.
+
+Le compte rendu de ce recalcul, sous `post`, dit ce que le site a gardé
+(agent 1.0.31) :
+
+- `plugins_repares` : les préfixes dont le dossier a été redéclaré, soit parce
+  qu'il avait disparu de la meta, soit parce qu'ils étaient en attente ;
+- `plugins_repris` : ceux qui sont **effectivement revenus** dans la liste des
+  actifs. Déclarer un dossier n'active rien — c'est SPIP qui arbitre ;
+- `plugins_en_echec` : ceux qu'on a tenté de reprendre et que SPIP a refusés ;
+- `plugins_perdus` : ce que SPIP range dans `plugin_attente`, avec **son** motif
+  et le chemin ramené à la racine du site. Vingt au plus, chacun tronqué ;
+- `plugins_sortis` : la différence entre les actifs d'avant et d'après le
+  recalcul. Elle ne suffit pas à conclure, SVP désactivant un dépendant dès sa
+  propre action, donc avant ce relevé.
+
+Un plugin qui reste perdu fait rendre `ok` à faux, et le message nomme le
+préfixe et le motif de SPIP. Un agent d'avant la 1.0.31 ne joint rien de tout
+cela, et son silence vaut « on ne sait pas ».
 
 ### `plugin_svp_liberer`
 

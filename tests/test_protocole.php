@@ -1855,6 +1855,63 @@ verifier('kilo-octets', dashboard_octets(2048) === '2 Ko', dashboard_octets(2048
 verifier('méga-octets', dashboard_octets(5 * 1024 * 1024) === '5 Mo', dashboard_octets(5 * 1024 * 1024));
 verifier('zéro', dashboard_octets(0) === '0 o', dashboard_octets(0));
 
+echo "\n== Ce qu'un plugin perdu rapporte reste inerte ==\n";
+
+/* Le motif vient de SPIP, mais il a traversé la meta d'un site géré : il voyage
+   donc comme tout le reste, par le même tamis. Trois règles, et chacune a sa
+   raison d'être ici plutôt que dans la fonction qui l'appelle. */
+
+verifier(
+	'les deux signes de comparaison de SPIP sont rendus lisibles',
+	dashagent_plugins_inerte('en version &ge; 1.0.0 et &le; 1.0.0.', 300)
+		=== 'en version ≥ 1.0.0 et ≤ 1.0.0.',
+	dashagent_plugins_inerte('en version &ge; 1.0.0 et &le; 1.0.0.', 300)
+);
+/* Et eux seuls. Remettre un `&lt;` en chevron reviendrait à refabriquer le
+   balisage qu'on vient de retirer — la règle que le dépôt tient partout. */
+verifier(
+	'les entités de balisage ne sont pas décodées',
+	dashagent_plugins_inerte('&lt;script&gt; et &amp;', 300) === '&lt;script&gt; et &amp;',
+	dashagent_plugins_inerte('&lt;script&gt; et &amp;', 300)
+);
+verifier(
+	'une balise est retirée',
+	dashagent_plugins_inerte('<b>x</b>y', 300) === 'xy',
+	dashagent_plugins_inerte('<b>x</b>y', 300)
+);
+/* Un retour à la ligne dans un chemin fabriquerait une fausse entrée dans la
+   liste que la tour affiche. */
+verifier(
+	'les retours à la ligne ne fabriquent pas de fausse entrée',
+	dashagent_plugins_inerte("a\nb\r\nc", 300) === 'a b c',
+	dashagent_plugins_inerte("a\nb\r\nc", 300)
+);
+/* La coupe se fait sur un caractère et non sur un octet : un motif français
+   atteint le plafond en pleine lettre accentuée, et `substr()` rendrait un
+   demi-caractère — que la page afficherait en losange. */
+verifier(
+	'la coupe compte des caractères, pas des octets',
+	dashagent_plugins_inerte(str_repeat('é', 10), 10) === str_repeat('é', 10),
+	strlen(dashagent_plugins_inerte(str_repeat('é', 10), 10)) . ' octets'
+);
+verifier(
+	'et elle coupe bien quand il faut',
+	dashagent_plugins_inerte(str_repeat('é', 12), 10) === str_repeat('é', 10)
+);
+verifier(
+	'aucun caractère tronçonné',
+	mb_check_encoding(dashagent_plugins_inerte(str_repeat('é', 40), 15), 'UTF-8')
+);
+/* Et le repli. La classe des caractères de contrôle ne nomme que des octets
+   ASCII : avec le `u`, `preg` rendrait `null` sur un motif qui n'est pas de
+   l'UTF-8 valide, et l'on perdrait le motif entier au lieu d'un caractère. Un
+   site géré peut très bien répondre du latin-1. */
+verifier(
+	"un motif qui n'est pas de l'UTF-8 ne fait pas tout perdre",
+	dashagent_plugins_inerte("ab\xC3\x28cd", 3) !== '',
+	var_export(dashagent_plugins_inerte("ab\xC3\x28cd", 3), true)
+);
+
 echo "\n== Le dossier d'un plugin porte sa version ==\n";
 
 verifier(

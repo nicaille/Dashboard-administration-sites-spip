@@ -1848,6 +1848,129 @@ Trois choses que l'éprouver a apprises, et dont deux ne se devinent pas :
   l'attente ne peut pas être vraie, et elle s'est glissée dans l'outil écrit pour
   réparer la précédente.
 
+#### Un plafond `necessite` désactive en cascade, et aucune case ne rallume
+
+L'autre cause de désactivation, signalée en production après une mise à jour de
+plugins : les plugins mis à jour ont **forcé la désactivation de ceux qui en
+dépendaient**. Ce n'est pas le dossier versionné de la section précédente, c'est
+la version elle-même — et le remède n'est pas le même.
+
+Mesuré sur un SPIP 4.4 réel, deux plugins d'essai dont l'un déclare
+`necessite zzzbase [1.0.0;1.0.0]` :
+
+- **SVP ne refuse rien.** Son décideur ne regarde les dépendances que du paquet
+  qu'on lui désigne, jamais celles des plugins déjà installés qui pointent vers
+  lui ;
+- **SPIP désactive le dépendant** dès que la version sort de l'intervalle, et
+  range son préfixe dans `plugin_attente` avec son motif dans
+  `plugin_erreur_activation` ;
+- **le dossier reste sur le disque**, intact. Rien n'est cassé, le plugin est
+  simplement éteint ;
+- **l'opération s'annonçait réussie**, et c'est le pire : 88 plugins actifs
+  avant, 87 après, et un compte rendu sans un mot ;
+- **le recocher ne marche pas.** Mesuré aussi : la réactivation échoue sur le
+  même motif, puisque la condition tient toujours. Le webmestre n'a aucun geste
+  à sa portée, et c'est ce qui rend la panne coûteuse.
+
+Trois réponses, dans cet ordre, parce que chacune rattrape ce que la précédente
+laisse passer.
+
+**Refuser avant d'agir** (`dashagent_dependants_casses()`, consultée par
+`dashagent_svp_preflight()`). On relit le `paquet.xml` de chaque plugin actif
+**sur le disque** — pas le catalogue, qui dit ce qui est publié et non ce qui est
+installé —, on y cherche les `<necessite>` qui nomment la cible, et on fait juger
+l'intervalle par **`plugin_version_compatible()`**, seul lecteur de cette
+grammaire dans SPIP (bornes ouvertes, versions candidates). En réécrire une copie
+serait la faute déjà payée sur les statuts de chantier.
+
+Le refus porte la raison `dependants`, et c'est la **liste blanche** de
+`dashboard_chantier_svp_repli()` qui le rend sûr : une raison inconnue d'elle
+n'ouvre pas le repli par archive, lequel aurait cassé le dépendant tout autant.
+Un garde-fou que l'appelant contourne n'est pas un garde-fou — vérifié, pas
+supposé.
+
+Il se lève par `forcer`, et **la tour n'arme aucun bouton pour cela**. C'est le
+choix déjà fait pour le saut de branche : *signalé, jamais proposé*. Éteindre
+sciemment un plugin sur un site de production n'est pas une décision qui se prend
+d'un clic dans un tableau de bord ; le message dit quoi corriger, et la capacité
+existe côté agent pour le jour où elle se décidera.
+
+**Dire ce qu'on a perdu** (`dashagent_svp_conclure()`). Et c'est là que le banc a
+trouvé une faute que la relecture n'aurait pas vue : le premier jet comparait le
+nombre d'actifs **avant et après** `dashagent_apres_maj()`. Or SVP désactive le
+dépendant **dès sa propre action**, donc bien avant que cette fonction ne relève
+son « avant ». Les deux comptes valaient 87, la différence était vide, et
+l'opération s'annonçait réussie en ayant perdu un plugin.
+
+Ce qui le sait est `plugin_attente`, que SPIP écrit avec son motif. D'où le
+verdict sur **l'union des deux sources** — *le succès se constate sur
+l'inventaire, pas sur la réponse* —, et le motif du core repris tel quel : lui
+seul connaît la cause.
+
+**Rattraper ce qui était éteint à tort** (`dashagent_plugins_reconcilier()`,
+appelée par `dashagent_apres_maj()`). Deux boucles : les actifs dont le dossier a
+disparu, et les préfixes en attente. Le dossier **se demande au disque**
+(`dashagent_dossier_du_prefixe()`), la meta étant précisément ce qui est faux au
+moment où l'on en a besoin.
+
+La mesure a corrigé deux idées fausses que j'avais sur cette fonction :
+
+- **le core reprend déjà ses plugins en attente tout seul.**
+  `ecrire_plugin_actifs()` réinjecte `plugin_attente` à chaque appel, y compris en
+  mode « ajoute » (`ecrire/inc/plugin.php`, autour de la ligne 805). Et sous la
+  garde `isset($GLOBALS['meta']['plugin_attente'])`, soit **l'instantané lu à
+  l'amorçage** : c'est le `lire_metas()` déjà posé pour l'alerte de crash qui le
+  rend efficace, et il fait donc double emploi. Neutraliser notre boucle d'attente
+  ne change rien au rattrapage dans le cas courant ;
+- **mais le core réinjecte le chemin de la meta sans vérifier qu'il existe** — il
+  ajoute `liste_chemin_plugin($a)` *après* le filtrage par `is_plugin_dir()`.
+  Quand le dossier du plugin en attente a bougé lui aussi, le mutant déclare donc
+  le plugin « actif » sur un dossier disparu, état qui le fera tomber au recalcul
+  suivant. Mesuré des deux côtés : avec notre boucle, `auto/zzzdep/v1.0.2` et
+  `repris` qui le nomme ; sans elle, `auto/zzzdep/v1.0.0`, qui n'existe plus.
+
+**Et « repris » doit vouloir dire « revenu ».** Déclarer un dossier n'active
+rien : c'est SPIP qui arbitre, et il refuse tout plugin dont la condition de
+désactivation tient toujours. Le premier jet annonçait la reprise sur la seule
+tentative, si bien que la tour lisait un rattrapage qui n'avait pas eu lieu. La
+liste se recoupe donc avec les actifs **d'après** le recalcul, ce qui reste en
+plan se lit dans `plugins_en_echec`, et le motif dans `plugins_perdus`.
+
+Deux pièges de l'outillage rencontrés en écrivant les garde-fous, tous deux déjà
+consignés plus haut et payés une fois de plus :
+
+- **les trois contrôles qui cherchent une clef de tableau** (`'forcer'`,
+  `'plugins_perdus'`, `'plugins_repris'`) étaient écrits sur
+  `php_sans_commentaires()`, qui écarte les chaînes littérales **à dessein**. Ils
+  ne pouvaient pas réussir, et ils échouaient sur du code juste. D'où
+  `php_sans_remarques()`, le second tamis, désormais une fonction nommée plutôt
+  qu'un bloc recopié ;
+- **deux positions ne se comparent que sur le même texte.** Le contrôle d'ordre
+  lisait le décalage du recalcul sur un tamis et celui de la clef sur l'autre :
+  la comparaison ne voulait rien dire.
+
+Le tamis des motifs, enfin, a livré deux défauts à lui seul
+(`dashagent_plugins_inerte()`) :
+
+- **la coupe se faisait sur l'octet.** Un motif français atteint le plafond en
+  pleine lettre accentuée, et `substr()` rendait un demi-caractère ;
+- **le `u` sur une classe purement ASCII faisait tout perdre.** La classe des
+  caractères de contrôle ne nomme que des octets ; avec le modificateur, `preg`
+  rend `null` sur un motif qui n'est pas de l'UTF-8 valide, et c'est le motif
+  entier qui disparaissait au lieu d'un caractère. Un site géré peut très bien
+  répondre du latin-1.
+
+Et les deux signes de comparaison que SPIP compose lui-même — `&ge;`, `&le;` —
+sont rendus, **eux seuls** : une liste fermée de deux caractères qui ne peuvent
+pas ouvrir de balise. Décoder les entités en général reviendrait à refabriquer le
+balisage qu'on vient de retirer.
+
+Ce que le banc ne prouve pas, et qu'il faut savoir : **il ne reproduit pas la
+cascade sur plus d'un niveau.** Un plugin qui dépend d'un dépendant tomberait
+avec lui, et la réconciliation devrait alors les reprendre dans le bon ordre —
+l'ordre étant celui que `ecrire_plugin_actifs()` calcule, pas le nôtre. Rien ne
+suggère que ça échoue ; rien ne l'établit non plus.
+
 ### Un message d'erreur sans son endroit ne sert à rien
 
 `getMessage()` suffit pour une erreur qu'on a levée soi-même, et pas du tout
