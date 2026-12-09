@@ -153,6 +153,75 @@ for (const attendue of ['spip_dashagent_journal', 'spip_dashagent_nonces', 'spip
 	dit(attendue, tables.includes(attendue));
 }
 
+console.log('\n### Migration de schéma depuis une version antérieure');
+
+/* Le parcours installait la base à neuf, donc SPIP ne jouait que l'étape
+   `create` : les dix-sept branches de migration des deux plugins n'étaient
+   jamais exécutées. C'est par là qu'est passée la régression de la tour
+   1.0.46, dont la synchronisation échouait en silence sur une colonne absente.
+
+   `executer.sh` installe donc d'abord une version dont le `schema=` diffère du
+   courant, puis pose celle du jour par-dessus. Ce qui se vérifie ici n'est pas
+   « la mise à jour a répondu OK » — c'est exactement ce que disait la 1.0.46 —
+   mais **l'état de la base après coup**. */
+
+const litSchema = (brut) => Object.fromEntries(
+	String(brut || '').trim().split(/\s+/).filter(Boolean)
+		.map((p) => p.split('=')).filter((p) => p.length === 2));
+
+const depart = Object.fromEntries(
+	String(process.env.MIGRATION_DEPART || '').trim().split(/\s+/).filter(Boolean)
+		.map((e) => {
+			const [prefixe, reste] = e.split('=');
+			const [dossier, avant, cible] = String(reste || '').split(':');
+			return [prefixe, { dossier, avant, cible }];
+		}));
+
+const schemaAvant = litSchema(process.env.MIGRATION_SCHEMA_AVANT);
+const schemaApres = litSchema(process.env.MIGRATION_SCHEMA_APRES);
+
+let migrationsJouees = 0;
+for (const [prefixe, d] of Object.entries(depart)) {
+	if (!d.dossier) {
+		/* Aucune version à schéma plus ancien dans l'historique : il n'y a rien à
+		   jouer, et le dire vaut mieux que passer au vert en silence. */
+		dit(`${prefixe} : aucune migration à éprouver`, true,
+			`schéma ${d.cible} inchangé dans tout l’historique du préfixe`);
+		continue;
+	}
+	migrationsJouees++;
+	/* Le contrôle qui compte : on **part bien d'un schéma antérieur**. Sans lui,
+	   le jour où la découverte de version tomberait en panne, tout passerait au
+	   vert sur un site neuf — et le trou serait rouvert sans que rien ne le
+	   dise. */
+	dit(`${prefixe} : la base part du schéma ${d.avant}`,
+		schemaAvant[prefixe] === d.avant, `meta lue : ${schemaAvant[prefixe] ?? '(aucune)'}`);
+	dit(`${prefixe} : la migration a porté la base en ${d.cible}`,
+		schemaApres[prefixe] === d.cible, `meta lue : ${schemaApres[prefixe] ?? '(aucune)'}`);
+	dit(`${prefixe} : le schéma a réellement bougé`,
+		schemaAvant[prefixe] !== schemaApres[prefixe], `${schemaAvant[prefixe]} → ${schemaApres[prefixe]}`);
+}
+
+dit('au moins une migration a été jouée', migrationsJouees >= 1,
+	`${migrationsJouees} plugin(s) migré(s)`);
+
+/* Et ce que la migration devait produire, dérivé des déclarations et jamais
+   d'une liste écrite ici : une liste à la main ne suit pas quand une colonne
+   s'ajoute, et c'est la faute déjà payée sur les tables. */
+/* Le détail distingue les deux : une sonde qui n'a pas pu charger la fonction
+   ne dit rien de la base, et l'afficher comme une table manquante enverrait
+   chercher au mauvais endroit. Premier jet, et il a fallu lister les tables à
+   la main pour s'en rendre compte. */
+const sondeMuette = (v) => v === 'fonction_absente'
+	? 'la sonde n’a pas pu charger la fonction — ce n’est pas un verdict sur la base' : null;
+
+dit('toutes les tables déclarées sont présentes après migration',
+	process.env.MIGRATION_TABLES === 'oui',
+	sondeMuette(process.env.MIGRATION_TABLES) || process.env.MIGRATION_TABLES || '(non mesuré)');
+dit('aucune colonne déclarée ne manque après migration',
+	String(process.env.MIGRATION_COLONNES || '') === '',
+	sondeMuette(process.env.MIGRATION_COLONNES) || process.env.MIGRATION_COLONNES || '(aucune)');
+
 console.log('\n### Pages de l’espace privé');
 await ouvrir(page, 'vue du parc', '/ecrire/?exec=dashboard');
 await ouvrir(page, 'configuration du tableau de bord', '/ecrire/?exec=configurer_tourdecontrole');

@@ -39,6 +39,45 @@ fi
 #   DASHBOARD_TEST_PREPARATION_SEULE=1 tests/integration/executer.sh <zip> <port>
 #   cd <site> && php -d opcache.revalidate_freq=0 -S 127.0.0.1:<port> -t <site> &
 #   DASHBOARD_TEST_SANS_PREPARATION=1 tests/integration/executer.sh <zip> <port>
+# ---------------------------------------------------------------------------
+# Migration de schéma : partir d'une version plus ancienne, pas d'un site neuf.
+#
+# Le parcours installait la base **à neuf**, donc SPIP ne jouait que l'étape
+# `create` — « installation : on ne fait que l'operation create »,
+# `ecrire/base/upgrade.php`. Les dix-sept branches de migration des deux
+# plugins n'étaient donc **jamais exécutées**, et c'est par là qu'est passée la
+# régression de la tour 1.0.46, celle qui ajoutait une colonne : sur une tour
+# dont la migration n'avait pas joué, la synchronisation échouait en silence.
+#
+# On installe donc d'abord une version dont le `schema=` diffère du courant, et
+# on monte ensuite. **Pas la version précédente** : deux versions successives
+# déclarent souvent le même schéma — 1.0.48 et 1.0.49 par exemple —, et la
+# montée ne jouerait alors aucune branche. Un contrôle qui perd son sujet ne le
+# dit jamais, d'où la recherche sur le schéma et non sur le numéro de version.
+#
+# Rend le nom du dossier et le commit, séparés par une arobase, ou rien.
+plugin_version_a_schema_anterieur() {
+	local prefixe="$1" courant="$2" c d s
+	command -v git >/dev/null 2>&1 || return 0
+	git -C "$RACINE" rev-parse --git-dir >/dev/null 2>&1 || return 0
+	for c in $(git -C "$RACINE" log --format=%H -300 -- plugins/ 2>/dev/null); do
+		d="$(git -C "$RACINE" ls-tree --name-only "$c" plugins/ 2>/dev/null \
+			| grep -E "^plugins/$prefixe-[0-9]" | sort -V | tail -1)"
+		[ -n "$d" ] || continue
+		s="$(git -C "$RACINE" show "$c:$d/paquet.xml" 2>/dev/null \
+			| grep -o 'schema="[^"]*"' | cut -d'"' -f2)"
+		[ -n "$s" ] || continue
+		if [ "$s" != "$courant" ]; then
+			echo "$(basename "$d")@$c"
+			return 0
+		fi
+	done
+}
+
+schema_declare() {
+	grep -o 'schema="[^"]*"' "$1/paquet.xml" 2>/dev/null | cut -d'"' -f2
+}
+
 if [ -z "${DASHBOARD_TEST_SANS_PREPARATION:-}" ]; then
 echo "== Préparation du site dans $SITE"
 rm -rf "$TRAVAIL"; mkdir -p "$SITE"
@@ -51,7 +90,29 @@ fi
 mkdir -p "$SITE/plugins" "$SITE/config/bases"
 # Les dossiers portent leur version : on les prend au glob plutôt que de
 # figer un numéro que la prochaine montée de version démentirait.
-cp -a "$RACINE"/plugins/tourdecontrole-* "$RACINE"/plugins/tourdecontrole_agent-* "$SITE/plugins/"
+# On pose d'abord, quand elle existe, une version à schéma plus ancien : c'est
+# elle qui crée les tables dans leur forme d'avant, seul état où une migration
+# ait quelque chose à faire. La version du jour arrive juste après l'activation.
+MIGRATION_DEPART=""
+for prefixe in tourdecontrole tourdecontrole_agent; do
+	dossier_courant="$(basename "$(ls -d "$RACINE"/plugins/$prefixe-* | sort -V | tail -1)")"
+	schema_courant="$(schema_declare "$RACINE/plugins/$dossier_courant")"
+	trouve="$(plugin_version_a_schema_anterieur "$prefixe" "$schema_courant")"
+	if [ -n "$trouve" ]; then
+		ancien="${trouve%@*}"; commit="${trouve#*@}"
+		# Sans `--strip-components` : l'archive porte déjà le chemin
+		# `plugins/<dossier>`, et le dépouiller ferait atterrir le plugin à la
+		# racine du site. Mesuré : le schéma de départ ressortait vide.
+		git -C "$RACINE" archive "$commit" "plugins/$ancien" | tar -x -C "$SITE"
+		schema_ancien="$(schema_declare "$SITE/plugins/$ancien")"
+		echo "   $prefixe : départ en $ancien (schéma $schema_ancien → $schema_courant)"
+		MIGRATION_DEPART="$MIGRATION_DEPART$prefixe=$ancien:$schema_ancien:$schema_courant "
+	else
+		cp -a "$RACINE/plugins/$dossier_courant" "$SITE/plugins/"
+		echo "   $prefixe : aucune version à schéma plus ancien — aucune migration à jouer"
+		MIGRATION_DEPART="$MIGRATION_DEPART$prefixe=:$schema_courant:$schema_courant "
+	fi
+done
 chmod -R 777 "$SITE/tmp" "$SITE/local" "$SITE/config" "$SITE/IMG" "$SITE/plugins" 2>/dev/null
 fi
 
@@ -147,6 +208,122 @@ if [ -z "$active" ]; then
 	echo "activation des plugins échouée" >&2
 	exit 1
 fi
+echo "== Migration de schéma depuis une version antérieure"
+# Les metas de schéma **avant** : elles disent d'où l'on part, et sans elles un
+# contrôle qui passe au vert ne prouverait rien — c'est la leçon du test qui
+# perd son sujet.
+cat > "$SITE/zz-schema.php" <<'PHPEOF'
+<?php
+use function SpipLeague\Component\Kernel\param;
+require_once __DIR__ . '/vendor/autoload.php';
+include_once param('spip.dirs.core') . 'inc_version.php';
+include_spip('inc/meta');
+include_spip('base/abstract_sql');
+include_spip('inc/plugin');
+include_spip('inc/texte');
+include_spip('inc/filtres');
+header('Content-Type: text/plain; charset=utf-8');
+if (isset($_GET['declarer']) || isset($_GET['migrer'])) {
+	// **Déclarer le nouveau dossier d'abord.** `plugin_installes_meta()`
+	// parcourt `$GLOBALS['meta']['plugin']` et installe le dossier que la meta
+	// nomme : tant qu'elle désigne l'ancien, c'est l'ancienne version qui se
+	// réinstalle, et aucune migration ne se joue. Mesuré : le schéma restait à
+	// 1.0.13 après la montée, sans la moindre erreur.
+	$dossiers = [];
+	foreach (['tourdecontrole', 'tourdecontrole_agent'] as $prefixe) {
+		foreach ((array) glob(_DIR_PLUGINS . $prefixe . '-*', GLOB_ONLYDIR) as $chemin) {
+			$dossiers[] = basename($chemin) . '/';
+		}
+	}
+	ecrire_plugin_actifs($dossiers, false, 'ajoute');
+	lire_metas();
+}
+// En deux requêtes, comme l'activation plus haut : les caches de chargement
+// écrits par la déclaration ne sont relus qu'au passage suivant.
+if (isset($_GET['migrer'])) {
+	ob_start();
+	plugin_installes_meta();
+	ob_end_clean();
+	lire_metas();
+}
+lire_metas();
+$sortie = [];
+foreach (['tourdecontrole', 'tourdecontrole_agent'] as $prefixe) {
+	$sortie[] = $prefixe . '=' . (string) ($GLOBALS['meta'][$prefixe . '_base_version'] ?? '');
+}
+// Les colonnes manquantes se dérivent des déclarations, jamais d'une liste
+// écrite ici : une liste à la main ne suit pas quand une colonne s'ajoute.
+// Deux fichiers, et pas un seul : `dashboard_colonnes_absentes()` vit dans
+// `inc/`, mais `dashboard_tables_presentes()` vit dans le fichier de fonctions
+// du plugin, celui que SPIP charge tout seul pour les plugins actifs. Le
+// premier jet n'incluait que l'`inc/`, et imprimait donc « non » là où il
+// fallait lire « je n'ai pas pu poser la question » — une fonction introuvable
+// déguisée en base incomplète.
+include_spip('inc/dashboard_client');
+include_spip('tourdecontrole_fonctions');
+
+if (!function_exists('dashboard_tables_presentes')) {
+	$sortie[] = 'tables=fonction_absente';
+} else {
+	$sortie[] = 'tables=' . (dashboard_tables_presentes() ? 'oui' : 'non');
+}
+
+if (!function_exists('dashboard_colonnes_absentes')) {
+	$sortie[] = 'colonnes_absentes=fonction_absente';
+} else {
+	$absentes = [];
+	foreach (['spip_dashboard_sites', 'spip_dashboard_plugins', 'spip_dashboard_chantiers'] as $table) {
+		foreach ((array) dashboard_colonnes_absentes($table) as $colonne) {
+			$absentes[] = $table . '.' . $colonne;
+		}
+	}
+	$sortie[] = 'colonnes_absentes=' . implode(',', $absentes);
+}
+echo implode("\n", $sortie) . "\nSCHEMA_FIN\n";
+PHPEOF
+
+lire_schema() {
+	local url="$1" essai sortie
+	for essai in 1 2 3; do
+		sortie="$(curl -s --noproxy '*' "$url")"
+		case "$sortie" in *SCHEMA_FIN*) echo "$sortie"; return 0;; esac
+	done
+	echo "$sortie"
+}
+
+MIGRATION_AVANT="$(lire_schema "$BASE/zz-schema.php" | grep -E '^tourdecontrole' | tr '\n' ' ')"
+echo "   avant : $MIGRATION_AVANT"
+
+# La version du jour arrive **à côté** de l'ancienne, comme le veut la
+# convention des dossiers versionnés, et SPIP retient la plus élevée.
+cp -a "$RACINE"/plugins/tourdecontrole-* "$RACINE"/plugins/tourdecontrole_agent-* "$SITE/plugins/"
+chmod -R 777 "$SITE/plugins" 2>/dev/null
+
+lire_schema "$BASE/zz-schema.php?declarer=1" >/dev/null
+MIGRATION_APRES="$(lire_schema "$BASE/zz-schema.php?migrer=1")"
+echo "   après : $(echo "$MIGRATION_APRES" | grep -E '^tourdecontrole' | tr '\n' ' ')"
+echo "   base  : $(echo "$MIGRATION_APRES" | grep -E '^tables=|^colonnes_absentes=' | tr '\n' ' ')"
+
+export MIGRATION_DEPART
+export MIGRATION_SCHEMA_AVANT="$MIGRATION_AVANT"
+export MIGRATION_SCHEMA_APRES="$(echo "$MIGRATION_APRES" | grep -E '^tourdecontrole' | tr '\n' ' ')"
+export MIGRATION_TABLES="$(echo "$MIGRATION_APRES" | grep -E '^tables=' | cut -d= -f2)"
+export MIGRATION_COLONNES="$(echo "$MIGRATION_APRES" | grep -E '^colonnes_absentes=' | cut -d= -f2)"
+
+# Le ménage : on retire les anciens dossiers et on **déclare les nouveaux dans
+# le même geste**. Les retirer sans déclarer laisserait la meta désigner un
+# dossier disparu, c'est-à-dire exactement la panne que ce dépôt a déjà payée.
+for entree in $MIGRATION_DEPART; do
+	ancien="${entree#*=}"; ancien="${ancien%%:*}"
+	[ -n "$ancien" ] && rm -rf "$SITE/plugins/$ancien"
+done
+curl -s --noproxy '*' "$BASE/zz-activer.php" >/dev/null || true
+curl -s --noproxy '*' "$BASE/zz-activer.php" | grep -q PLUGINS_ACTIFS || {
+	echo "les plugins ne sont plus actifs après la migration" >&2
+	exit 1
+}
+rm -f "$SITE/zz-schema.php"
+
 rm -f "$SITE/zz-activer.php"
 
 echo "== Plugin de test et dépôt local (pour la mise à jour)"
