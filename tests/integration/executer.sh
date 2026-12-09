@@ -223,11 +223,28 @@ include_spip('inc/plugin');
 include_spip('inc/texte');
 include_spip('inc/filtres');
 header('Content-Type: text/plain; charset=utf-8');
-if (isset($_GET['migrer'])) {
+if (isset($_GET['declarer']) || isset($_GET['migrer'])) {
+	// **Déclarer le nouveau dossier d'abord.** `plugin_installes_meta()`
+	// parcourt `$GLOBALS['meta']['plugin']` et installe le dossier que la meta
+	// nomme : tant qu'elle désigne l'ancien, c'est l'ancienne version qui se
+	// réinstalle, et aucune migration ne se joue. Mesuré : le schéma restait à
+	// 1.0.13 après la montée, sans la moindre erreur.
+	$dossiers = [];
+	foreach (['tourdecontrole', 'tourdecontrole_agent'] as $prefixe) {
+		foreach ((array) glob(_DIR_PLUGINS . $prefixe . '-*', GLOB_ONLYDIR) as $chemin) {
+			$dossiers[] = basename($chemin) . '/';
+		}
+	}
+	ecrire_plugin_actifs($dossiers, false, 'ajoute');
 	lire_metas();
+}
+// En deux requêtes, comme l'activation plus haut : les caches de chargement
+// écrits par la déclaration ne sont relus qu'au passage suivant.
+if (isset($_GET['migrer'])) {
 	ob_start();
 	plugin_installes_meta();
 	ob_end_clean();
+	lire_metas();
 }
 lire_metas();
 $sortie = [];
@@ -269,6 +286,7 @@ echo "   avant : $MIGRATION_AVANT"
 cp -a "$RACINE"/plugins/tourdecontrole-* "$RACINE"/plugins/tourdecontrole_agent-* "$SITE/plugins/"
 chmod -R 777 "$SITE/plugins" 2>/dev/null
 
+lire_schema "$BASE/zz-schema.php?declarer=1" >/dev/null
 MIGRATION_APRES="$(lire_schema "$BASE/zz-schema.php?migrer=1")"
 echo "   après : $(echo "$MIGRATION_APRES" | grep -E '^tourdecontrole' | tr '\n' ' ')"
 echo "   base  : $(echo "$MIGRATION_APRES" | grep -E '^tables=|^colonnes_absentes=' | tr '\n' ' ')"
