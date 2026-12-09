@@ -454,6 +454,84 @@ toujours. Aucune montée de schéma n'y est jouée à partir d'un état antérie
 Une migration qui ne passe pas, ou qui passe à moitié, ne peut donc pas y être
 vue — et c'est le troisième défaut de production que cet écart laisse filer.
 
+### Un site neuf ne joue aucune migration
+
+C'est l'angle mort signalé plus haut — *le parcours installe la base à neuf* —
+et voici comment il a été fermé.
+
+SPIP ne joue, à l'installation, que l'étape `create` : « installation : on ne
+fait que l'operation create », `ecrire/base/upgrade.php`. Les **dix-sept
+branches de migration** des deux plugins — treize pour la tour, quatre pour
+l'agent — n'étaient donc jamais exécutées. Or en production aucun site n'est
+neuf : chaque mise à jour emprunte exactement le chemin que le harnais ne
+prenait jamais.
+
+Le parcours installe désormais d'abord une version antérieure, puis pose celle
+du jour et déclenche la montée.
+
+**Le choix de la version de départ ne se fait pas sur le numéro.** Le premier
+plan disait « N-1 → N » ; la mesure l'a démenti aussitôt : 1.0.48 et 1.0.49
+déclarent le même `schema=`, et la montée n'aurait joué aucune branche. Un
+contrôle qui perd son sujet ne le dit jamais. La recherche porte donc sur le
+`schema=` du `paquet.xml`, en remontant l'historique git jusqu'à la dernière
+version qui en déclare un autre — `tourdecontrole-1.0.45`, schéma 1.0.13, ce
+qui fait jouer la branche 1.0.14, celle-là même de l'incident de la 1.0.46.
+
+Quand il n'existe aucune version à schéma plus ancien — le cas de l'agent,
+dont le schéma n'a pas bougé depuis le renommage de préfixe —, le contrôle
+**le dit** plutôt que de passer au vert sans sujet.
+
+**Ce qui se vérifie n'est pas la réponse, c'est la base.** « La mise à jour a
+réussi » est exactement ce que disait la 1.0.46 pendant qu'elle n'écrivait
+aucun champ. Cinq affirmations : la base part bien d'un schéma antérieur, elle
+arrive au schéma cible, le schéma a **réellement** bougé, toutes les tables
+déclarées sont là, aucune colonne déclarée ne manque. Les deux dernières se
+dérivent des déclarations, jamais d'une liste écrite dans le test.
+
+Éprouvé par mutation, et le résultat vaut d'être lu en entier : la branche
+`1.0.14` vidée, **le schéma avance quand même** — 1.0.13 → 1.0.14 en meta, donc
+SPIP croit la migration faite — et c'est le contrôle de la base qui tombe, en
+nommant `spip_dashboard_sites.plugins_crash`. Les deux familles de contrôles ne
+font donc pas doublon : *vérifier qu'une migration a tourné ne dit rien de ce
+qu'elle a fait*.
+
+Trois défauts trouvés en l'écrivant, aucun deviné, et tous par la trace :
+
+- **`git archive` porte déjà le chemin `plugins/<dossier>`**, et le dépouiller
+  d'un niveau faisait atterrir l'ancienne version à la racine du site. Le
+  schéma de départ ressortait vide, ce que la ligne affichée a montré du
+  premier coup ;
+- **`plugin_installes_meta()` installe le dossier que la *meta* nomme**, pas ce
+  que porte le disque. Tant qu'elle désignait encore l'ancien, c'est l'ancienne
+  version qui se réinstallait — schéma inchangé après la montée, sans la
+  moindre erreur. La déclaration du nouveau dossier précède donc l'installation,
+  et en deux requêtes, les caches de chargement n'étant relus qu'au passage
+  suivant. C'est le contrôle écrit à l'envers qui l'a attrapé : « le schéma a
+  réellement bougé » est tombé, là où un contrôle « la mise à jour a répondu
+  OK » serait passé au vert ;
+- **une fonction introuvable n'est pas une table manquante.** La sonde
+  n'incluait que `inc/dashboard_client.php`, où vit
+  `dashboard_colonnes_absentes()`, alors que `dashboard_tables_presentes()` vit
+  dans le fichier de fonctions du plugin. Elle imprimait donc « non » là où il
+  fallait lire « je n'ai pas pu poser la question », et il a fallu lister les
+  neuf tables à la main pour s'en rendre compte. C'est la règle déjà écrite
+  pour le frontal — *ce qu'on ne reconnaît pas ne se nomme pas* —, et elle vaut
+  aussi pour nos propres sondes.
+
+Enfin, le ménage retire les anciens dossiers et **déclare les nouveaux dans le
+même geste** : les retirer sans déclarer laisserait la meta désigner un dossier
+disparu, c'est-à-dire la panne que ce dépôt a déjà payée deux fois.
+
+**Une mutation s'éprouve hors de l'arbre de travail.** Saboter une branche de
+migration dans le dépôt lui-même, c'est un instant où un `git push` malheureux
+livre au parc la régression qu'on cherchait à prévenir. Le clone sous bac à
+sable garde l'historique, donc la découverte de version, et ne risque rien.
+
+Ce qui reste découvert, pour ne pas lui prêter plus qu'il ne fait : **une seule
+branche est jouée**, la plus récente. Les seize autres attendent une passe
+profonde partant d'une version nettement plus ancienne — plus lente, et toutes
+les vieilles versions ne s'installent plus forcément sur un SPIP 4.4.
+
 ## La tour a son propre avis, et le confronte
 
 Tout ce que la tour savait des versions **disponibles** venait du catalogue SVP
