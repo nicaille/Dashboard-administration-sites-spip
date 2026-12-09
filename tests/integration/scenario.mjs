@@ -208,11 +208,19 @@ dit('au moins une migration a été jouée', migrationsJouees >= 1,
 /* Et ce que la migration devait produire, dérivé des déclarations et jamais
    d'une liste écrite ici : une liste à la main ne suit pas quand une colonne
    s'ajoute, et c'est la faute déjà payée sur les tables. */
+/* Le détail distingue les deux : une sonde qui n'a pas pu charger la fonction
+   ne dit rien de la base, et l'afficher comme une table manquante enverrait
+   chercher au mauvais endroit. Premier jet, et il a fallu lister les tables à
+   la main pour s'en rendre compte. */
+const sondeMuette = (v) => v === 'fonction_absente'
+	? 'la sonde n’a pas pu charger la fonction — ce n’est pas un verdict sur la base' : null;
+
 dit('toutes les tables déclarées sont présentes après migration',
-	process.env.MIGRATION_TABLES === 'oui', process.env.MIGRATION_TABLES || '(non mesuré)');
+	process.env.MIGRATION_TABLES === 'oui',
+	sondeMuette(process.env.MIGRATION_TABLES) || process.env.MIGRATION_TABLES || '(non mesuré)');
 dit('aucune colonne déclarée ne manque après migration',
 	String(process.env.MIGRATION_COLONNES || '') === '',
-	process.env.MIGRATION_COLONNES || '(aucune)');
+	sondeMuette(process.env.MIGRATION_COLONNES) || process.env.MIGRATION_COLONNES || '(aucune)');
 
 console.log('\n### Pages de l’espace privé');
 await ouvrir(page, 'vue du parc', '/ecrire/?exec=dashboard');

@@ -253,19 +253,32 @@ foreach (['tourdecontrole', 'tourdecontrole_agent'] as $prefixe) {
 }
 // Les colonnes manquantes se dérivent des déclarations, jamais d'une liste
 // écrite ici : une liste à la main ne suit pas quand une colonne s'ajoute.
-$absentes = [];
-if (function_exists('include_spip')) {
-	include_spip('inc/dashboard_client');
-	if (function_exists('dashboard_colonnes_absentes')) {
-		foreach (['spip_dashboard_sites', 'spip_dashboard_plugins', 'spip_dashboard_chantiers'] as $table) {
-			foreach ((array) dashboard_colonnes_absentes($table) as $colonne) {
-				$absentes[] = $table . '.' . $colonne;
-			}
+// Deux fichiers, et pas un seul : `dashboard_colonnes_absentes()` vit dans
+// `inc/`, mais `dashboard_tables_presentes()` vit dans le fichier de fonctions
+// du plugin, celui que SPIP charge tout seul pour les plugins actifs. Le
+// premier jet n'incluait que l'`inc/`, et imprimait donc « non » là où il
+// fallait lire « je n'ai pas pu poser la question » — une fonction introuvable
+// déguisée en base incomplète.
+include_spip('inc/dashboard_client');
+include_spip('tourdecontrole_fonctions');
+
+if (!function_exists('dashboard_tables_presentes')) {
+	$sortie[] = 'tables=fonction_absente';
+} else {
+	$sortie[] = 'tables=' . (dashboard_tables_presentes() ? 'oui' : 'non');
+}
+
+if (!function_exists('dashboard_colonnes_absentes')) {
+	$sortie[] = 'colonnes_absentes=fonction_absente';
+} else {
+	$absentes = [];
+	foreach (['spip_dashboard_sites', 'spip_dashboard_plugins', 'spip_dashboard_chantiers'] as $table) {
+		foreach ((array) dashboard_colonnes_absentes($table) as $colonne) {
+			$absentes[] = $table . '.' . $colonne;
 		}
 	}
-	$sortie[] = 'tables=' . (function_exists('dashboard_tables_presentes') && dashboard_tables_presentes() ? 'oui' : 'non');
+	$sortie[] = 'colonnes_absentes=' . implode(',', $absentes);
 }
-$sortie[] = 'colonnes_absentes=' . implode(',', $absentes);
 echo implode("\n", $sortie) . "\nSCHEMA_FIN\n";
 PHPEOF
 
