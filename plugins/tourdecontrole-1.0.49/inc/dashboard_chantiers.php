@@ -560,6 +560,13 @@ function dashboard_chantier_etape_plugin($chantier) {
 		return dashboard_chantier_plugin_svp_avancer($id_site, $prefixe, substr($reste, 4));
 	}
 
+	// « prep:<essais> » : le site s'est tu **pendant la préparation**, avant
+	// qu'aucune file ne soit constituée. Rien n'a été engagé sur lui, et c'est
+	// ce qui distingue cet état de `verif:`.
+	if (strncmp($reste, 'prep:', 5) === 0) {
+		return dashboard_chantier_plugin_prepare_verifier($id_site, $prefixe, (int) substr($reste, 5));
+	}
+
 	$prepare = dashboard_operation_plugin_svp_preparer($id_site, $prefixe);
 	if (!empty($prepare['ok'])) {
 		$actions = (array) ($prepare['data']['actions'] ?? []);
@@ -575,8 +582,20 @@ function dashboard_chantier_etape_plugin($chantier) {
 
 	$raison  = (string) ($prepare['data']['raison'] ?? '');
 	$message = (string) $prepare['message'];
+	$verdict = dashboard_chantier_prepare_verdict(false, (string) ($prepare['code'] ?? ''), $raison);
 
-	if (!dashboard_chantier_svp_repli($raison)) {
+	// Un silence n'est pas une réponse, et surtout pas celle qui autoriserait à
+	// déployer une archive sur un site dont on ne sait rien. On va constater.
+	if ($verdict === 'silence') {
+		return [
+			'ok'      => true,
+			'rester'  => true,
+			'reste'   => 'prep:1',
+			'message' => $prefixe . ' : le site n’a pas répondu à la préparation — vérification en cours',
+		];
+	}
+
+	if ($verdict === 'reponse') {
 		dashboard_journaliser($id_site, 'plugin_maj', 'erreur', $prefixe . ' : ' . $message, $prepare['data']);
 
 		return ['ok' => false, 'message' => $prefixe . ' : ' . $message];
@@ -596,6 +615,99 @@ function dashboard_chantier_etape_plugin($chantier) {
 	}
 
 	return ['ok' => !empty($reponse['ok']), 'message' => (string) $reponse['message']];
+}
+
+/**
+ * Que conclure de ce qu'a répondu la préparation SVP.
+ *
+ * Quatre issues, et **la deuxième manquait** — c'est la faute que ce correctif
+ * répare, et elle a coûté un parc entier.
+ *
+ * Un site géré qui se tait pendant qu'un plugin se remplace rend sa page
+ * d'erreur, pas du JSON : l'appel ressort `reponse_illisible`, c'est-à-dire un
+ * **silence**, et son `data` est vide. L'ancienne étape lisait alors une
+ * `raison` vide, que `dashboard_chantier_svp_repli()` accepte — la chaîne vide
+ * y figure pour les agents trop anciens pour en rendre une. Elle concluait donc
+ * « SVP n'est pas en mesure de traiter ce plugin » et **déployait l'archive
+ * par-dessus**, sur un site dont on ne savait rien.
+ *
+ * Deux dégâts, mesurés sur un SPIP réel : l'agent se remplace une seconde fois
+ * dans la foulée, et le repli laisse son dossier de sauvegarde **à l'intérieur
+ * de `auto/<prefixe>/`**, où SVP l'inventorie comme un second paquet local du
+ * même préfixe.
+ *
+ * C'est la règle d'ouverture du dépôt, appliquée là où elle ne l'était pas :
+ * *une réponse se respecte, un silence ne dit rien de l'issue*. Le silence se
+ * teste donc **avant** le repli, jamais après.
+ *
+ * Pure, et c'est voulu : elle décide sans réseau ni base, donc elle se vérifie.
+ *
+ * @param bool $ok L'appel a-t-il abouti
+ * @param string $code Code d'erreur de l'appel, quand il a échoué
+ * @param string $raison Raison rendue par l'agent, quand il en rend une
+ * @return string `file`, `silence`, `repli` ou `reponse`
+ */
+function dashboard_chantier_prepare_verdict($ok, $code, $raison) {
+	include_spip('inc/dashboard_client');
+
+	if ($ok) {
+		return 'file';
+	}
+	if (dashboard_silence((string) $code)) {
+		return 'silence';
+	}
+
+	return dashboard_chantier_svp_repli((string) $raison) ? 'repli' : 'reponse';
+}
+
+/**
+ * Redemander des nouvelles à un site muet **pendant la préparation**.
+ *
+ * Le pendant de `dashboard_chantier_plugin_verifier()`, à un détail près qui
+ * est tout : on ne sait pas si la file SVP a été constituée, et rendre la main
+ * à `svp:` ferait jouer une file peut-être vide — le chantier se conclurait
+ * alors sans avoir rien mis à jour, en annonçant un succès.
+ *
+ * On repart donc de la préparation, ce que le protocole autorise : elle repart
+ * d'une file propre, un reliquat d'une tentative abandonnée n'étant jamais
+ * rejoué.
+ *
+ * @param int $id_site
+ * @param string $prefixe
+ * @param int $essais Nombre de coups de sonde déjà donnés
+ * @return array
+ */
+function dashboard_chantier_plugin_prepare_verifier($id_site, $prefixe, $essais) {
+	include_spip('inc/dashboard_journal');
+	include_spip('inc/dashboard_sync');
+
+	$sync = dashboard_synchroniser($id_site, ['sans_depots' => true]);
+
+	if (!empty($sync['ok'])) {
+		return [
+			'ok'      => true,
+			'rester'  => true,
+			'reste'   => '',
+			'message' => $prefixe . ' : le site a répondu de nouveau — reprise de la préparation',
+		];
+	}
+
+	if ($essais < _DASHBOARD_PLUGIN_SILENCES) {
+		return [
+			'ok'      => true,
+			'rester'  => true,
+			'reste'   => 'prep:' . ($essais + 1),
+			'message' => $prefixe . ' : le site ne répond pas encore — tentative '
+				. ($essais + 1) . ' sur ' . _DASHBOARD_PLUGIN_SILENCES,
+		];
+	}
+
+	$message = $prefixe . ' : le site n’a pas répondu après ' . _DASHBOARD_PLUGIN_SILENCES
+		. ' tentatives. Rien n’a été engagé sur lui : vérifier son état avant de relancer.';
+
+	dashboard_journaliser($id_site, 'plugin_maj', 'erreur', $message, ['prefixe' => $prefixe, 'silences' => $essais]);
+
+	return ['ok' => false, 'message' => $message];
 }
 
 /**

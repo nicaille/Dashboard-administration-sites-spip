@@ -1855,6 +1855,68 @@ verifier('kilo-octets', dashboard_octets(2048) === '2 Ko', dashboard_octets(2048
 verifier('méga-octets', dashboard_octets(5 * 1024 * 1024) === '5 Mo', dashboard_octets(5 * 1024 * 1024));
 verifier('zéro', dashboard_octets(0) === '0 o', dashboard_octets(0));
 
+echo "\n== La préparation SVP : un silence n'est pas un refus ==\n";
+
+/* Le contrôle est écrit à l'envers, comme la règle du dépôt l'exige : celui-ci
+   échoue si le correctif disparaît. Sans la question du silence, un appel
+   illisible tombait sur une `raison` vide — que le repli accepte, la chaîne
+   vide y figurant pour les agents trop anciens — et la tour déployait une
+   archive sur un site dont elle ne savait rien. Mesuré en production : treize
+   sites d'un coup. */
+
+verifier(
+	'un appel abouti constitue la file',
+	dashboard_chantier_prepare_verdict(true, '', '') === 'file',
+	dashboard_chantier_prepare_verdict(true, '', '')
+);
+
+/* Les deux silences, nommés un par un : `dashboard_silence()` est seule à dire
+   lesquels le sont, et recopier sa liste ici serait la faute déjà payée sur les
+   statuts de chantier. On lui pose donc la question par la fonction qui décide. */
+verifier(
+	'une réponse illisible est un silence, pas un refus de SVP',
+	dashboard_chantier_prepare_verdict(false, 'reponse_illisible', '') === 'silence',
+	dashboard_chantier_prepare_verdict(false, 'reponse_illisible', '')
+);
+verifier(
+	'un échec de transport aussi',
+	dashboard_chantier_prepare_verdict(false, 'transport', '') === 'silence',
+	dashboard_chantier_prepare_verdict(false, 'transport', '')
+);
+
+/* Et le silence l'emporte sur la raison, quelle qu'elle soit : un `data` vide
+   n'en porte aucune, mais un frontal pourrait rendre n'importe quoi. */
+verifier(
+	'le silence se teste avant le repli, et l’emporte',
+	dashboard_chantier_prepare_verdict(false, 'reponse_illisible', 'svp_absent') === 'silence'
+);
+
+/* Ce que l'agent répond vraiment continue de décider comme avant. */
+verifier(
+	'SVP absent ouvre toujours le repli par archive',
+	dashboard_chantier_prepare_verdict(false, 'operation_echouee', 'svp_absent') === 'repli',
+	dashboard_chantier_prepare_verdict(false, 'operation_echouee', 'svp_absent')
+);
+verifier(
+	'un paquet inconnu de SVP aussi',
+	dashboard_chantier_prepare_verdict(false, 'operation_echouee', 'paquet_inconnu') === 'repli'
+);
+/* La chaîne vide garde son sens d'origine — un agent trop ancien pour rendre
+   une raison — mais seulement quand l'agent a bel et bien répondu. */
+verifier(
+	'un agent qui répond sans raison ouvre le repli',
+	dashboard_chantier_prepare_verdict(false, 'operation_echouee', '') === 'repli'
+);
+verifier(
+	'un verrou SVP est une réponse : on s’arrête',
+	dashboard_chantier_prepare_verdict(false, 'operation_echouee', 'verrou') === 'reponse',
+	dashboard_chantier_prepare_verdict(false, 'operation_echouee', 'verrou')
+);
+verifier(
+	'un refus pour dépendants cassés aussi',
+	dashboard_chantier_prepare_verdict(false, 'operation_echouee', 'dependants') === 'reponse'
+);
+
 echo "\n== Ce qu'un plugin perdu rapporte reste inerte ==\n";
 
 /* Le motif vient de SPIP, mais il a traversé la meta d'un site géré : il voyage
