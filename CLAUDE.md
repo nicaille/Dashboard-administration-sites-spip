@@ -108,6 +108,72 @@ tolérance d'horloge, la date venant du site géré et non de nous.
 Une sauvegarde adoptée n'a pas d'empreinte : l'inventaire n'en publie pas. Le
 rapatriement contrôle alors la taille annoncée, faute de SHA-256.
 
+### Un silence lu comme un refus fait déployer une archive à l'aveugle
+
+La faute la plus coûteuse du dépôt à ce jour, et elle tenait à **une chaîne vide
+dans une liste blanche**. Signalée en production : treize sites annoncés en
+échec, « Réponse non JSON (HTTP 404) : Fichier dashagent introuvable », et les
+agents retrouvés inactifs.
+
+Le chemin, et chaque maillon est anodin :
+
+- un site géré qui se tait pendant qu'un plugin se remplace rend **sa page
+  d'erreur**, pas du JSON. L'appel ressort `reponse_illisible`, c'est-à-dire un
+  **silence**, et `dashboard_reponse_erreur()` lui donne un `data` **vide** ;
+- `dashboard_chantier_etape_plugin()` lisait alors `data['raison']`, donc la
+  chaîne vide ;
+- `dashboard_chantier_svp_repli('')` rend **vrai** : la chaîne vide y figure
+  pour les agents trop anciens pour rendre une raison ;
+- la tour concluait donc « SVP n'est pas en mesure de traiter ce plugin » et
+  **déployait l'archive elle-même**, sur un site dont elle ne savait rien.
+
+L'étape n'appelait `dashboard_silence()` nulle part. Trois fonctions plus bas,
+`dashboard_chantier_plugin_svp_avancer()` la consulte correctement : c'est le
+premier passage, et lui seul, qui l'avait oubliée.
+
+Deux dégâts, mesurés sur un SPIP 4.4 réel :
+
+- **l'agent se remplace une seconde fois** dans la foulée, par un chemin
+  concurrent de celui que SVP était peut-être en train de jouer ;
+- le repli laisse son dossier de sauvegarde **à l'intérieur de
+  `auto/<prefixe>/`**, où `svp_actualiser_paquets_locaux()` l'inventorie comme
+  un **second paquet local du même préfixe**. Mesuré : deux lignes à
+  `001.000.031` pour un seul plugin. `version_compare()` écarte le dossier
+  horodaté, donc SPIP retient le bon — mais SVP, lui, raisonne désormais sur un
+  inventaire double.
+
+La règle est celle de la première page, appliquée là où elle ne l'était pas :
+**le silence se teste avant le repli, jamais après.** Testé après, il n'est
+jamais atteint sur une raison vide — qui est précisément ce que rend un appel
+illisible.
+
+`dashboard_chantier_prepare_verdict()` porte la décision, et elle est **pure** :
+elle tranche sans réseau ni base, donc elle se vérifie. Quatre issues — `file`,
+`silence`, `repli`, `reponse` — et la deuxième manquait.
+
+Le silence mène à `prep:<essais>`, et **pas** à `verif:`, qui existait déjà. La
+distinction est tout : `verif:` rend la main à `svp:`, c'est-à-dire à une file
+déjà constituée. Ici on ne sait pas si elle l'a été, et jouer une file vide
+conclurait le chantier **en annonçant un succès sans avoir rien mis à jour**.
+`prep:` repart donc de la préparation, ce que le protocole autorise — elle
+repart d'une file propre, un reliquat n'étant jamais rejoué.
+
+Ce que cette affaire apprend au-delà du correctif, et c'est le plus cher :
+**cinq hypothèses ont été éprouvées et réfutées avant celle-ci** — un dépôt
+corrompu, un fichier perdu entre deux versions, un `include` cassé par
+l'effacement du dossier, la fenêtre d'opcache, une archive injoignable en cours
+de mise à jour. Chacune était plausible à la lecture ; aucune ne tenait à la
+mesure. Ce qui a tranché n'est pas une relecture de plus mais **la lecture du
+chemin de décision, ligne à ligne, jusqu'à la liste blanche** — et la fenêtre
+d'opcache, bien réelle (404 pendant 21 s, mesurée), n'était que le déclencheur,
+pas la cause.
+
+Corollaire pour les listes blanches : **une entrée « valeur par défaut » dans
+une liste d'autorisation finit par autoriser ce qu'on n'a pas regardé.** La
+chaîne vide y était pour un cas précis et légitime ; elle a fini par couvrir
+tous les silences. Quand une liste blanche porte une entrée qui signifie
+« on ne sait pas », c'est le signe qu'il manque une question en amont.
+
 ### Mieux que constater : ne pas s'exposer au silence
 
 Le rattrapage sait dire ce qui s'est passé ; il ne sait pas l'empêcher. Depuis

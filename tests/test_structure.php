@@ -1881,6 +1881,60 @@ foreach ($sources_agent as $fichier) {
 }
 verifier('le ménage d’après mise à jour existe encore', $avec_repris === 1);
 
+$sources_tour = fichiers(chemin_plugin('tourdecontrole'), ['php']);
+
+/* **L'étape de préparation consulte le verdict, elle ne relit pas la raison.**
+   Le premier jet lisait `raison` et la passait directement au repli, sans
+   jamais demander s'il s'agissait d'un silence : un site muet y valait « SVP
+   n'est pas en mesure de traiter ce plugin », et la tour déployait une archive
+   par-dessus. Treize sites d'un coup, en production.
+
+   Le contrôle porte sur **le corps de l'étape**, et pas sur la présence de
+   l'appel dans le fichier : `dashboard_chantier_svp_repli()` y est nommée
+   ailleurs, et chercher largement laisserait repasser la faute. */
+$avec_etape = 0;
+foreach ($sources_tour as $fichier) {
+	$source = (string) file_get_contents($fichier);
+	$corps = corps_de_fonction($source, 'dashboard_chantier_etape_plugin');
+	if ($corps === '') {
+		continue;
+	}
+	$avec_etape++;
+	$appels = php_sans_commentaires('<' . '?php ' . $corps);
+	verifier(
+		'dashboard_chantier_etape_plugin() passe par le verdict de préparation',
+		(bool) preg_match('/(?<![\w$])dashboard_chantier_prepare_verdict\s*\(/', $appels)
+	);
+	/* Et elle ne décide plus du repli toute seule : la seule lectrice de
+	   `dashboard_chantier_svp_repli()` est désormais le verdict. */
+	verifier(
+		'et ne consulte plus le repli directement',
+		!preg_match('/(?<![\w$])dashboard_chantier_svp_repli\s*\(/', $appels)
+	);
+}
+verifier('l’étape de mise à jour d’un plugin existe encore', $avec_etape === 1);
+
+/* Le verdict, lui, doit poser la question du silence **avant** celle du repli.
+   L'ordre est tout : testé après, il ne serait jamais atteint sur une raison
+   vide, qui est précisément ce que rend un appel illisible. */
+$avec_verdict = 0;
+foreach ($sources_tour as $fichier) {
+	$source = (string) file_get_contents($fichier);
+	$corps = corps_de_fonction($source, 'dashboard_chantier_prepare_verdict');
+	if ($corps === '') {
+		continue;
+	}
+	$avec_verdict++;
+	$appels = php_sans_commentaires('<' . '?php ' . $corps);
+	$silence = preg_match('/(?<![\w$])dashboard_silence\s*\(/', $appels, $m, PREG_OFFSET_CAPTURE) ? $m[0][1] : -1;
+	$repli = preg_match('/(?<![\w$])dashboard_chantier_svp_repli\s*\(/', $appels, $m2, PREG_OFFSET_CAPTURE) ? $m2[0][1] : -1;
+	verifier(
+		'le verdict teste le silence avant le repli',
+		$silence >= 0 && $repli >= 0 && $silence < $repli
+	);
+}
+verifier('le verdict de préparation existe encore', $avec_verdict === 1);
+
 echo "\n== Clefs de langue référencées ==\n";
 
 $modules = [];
