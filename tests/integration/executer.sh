@@ -344,11 +344,19 @@ for prefixe in tourdecontrole tourdecontrole_agent; do
 	if [ -n "$retenu" ]; then
 		MIGRATION_DEPART="$MIGRATION_DEPART$prefixe=${retenu%|*}:${retenu#*|}:$cible "
 	else
-		# Aucun candidat ne tient : on repart de la version du jour, et le
-		# contrôle le dira au lieu de passer au vert sans sujet.
+		# Deux situations que rien ne distingue si on les nomme pareil, et la
+		# confusion coûte à celui qui relira le rapport dans six mois : la
+		# liste était **vide** — aucune version n'a jamais déclaré d'autre
+		# schéma —, ou elle ne l'était pas et **aucun candidat n'a tenu**. On
+		# repart de la version du jour dans les deux cas, mais on le dit
+		# autrement. Ce qu'on ne distingue pas, on ne le nomme pas.
 		cp -a "$RACINE"/plugins/$prefixe-* "$SITE/plugins/" 2>/dev/null
 		MIGRATION_DEPART="$MIGRATION_DEPART$prefixe=::$cible "
-		echo "   $prefixe : aucun candidat installable — aucune migration à jouer"
+		if [ "$rang" -eq 0 ]; then
+			echo "   $prefixe : aucune version à schéma plus ancien dans l’historique — rien à jouer"
+		else
+			echo "   $prefixe : $rang candidat(s) essayé(s), aucun installable — rien à jouer"
+		fi
 	fi
 done
 
