@@ -55,23 +55,44 @@ fi
 # montée ne jouerait alors aucune branche. Un contrôle qui perd son sujet ne le
 # dit jamais, d'où la recherche sur le schéma et non sur le numéro de version.
 #
-# Rend le nom du dossier et le commit, séparés par une arobase, ou rien.
-plugin_version_a_schema_anterieur() {
-	local prefixe="$1" courant="$2" c d s
+# Rend la liste des versions candidates au départ, **du schéma le plus ancien
+# au plus récent**, une par schéma distinct : `schéma|dossier|commit`.
+#
+# Du plus ancien, parce qu'une montée depuis le schéma le plus bas atteignable
+# joue **toutes** les branches intermédiaires, la plus récente comprise. Une
+# passe profonde subsume donc la passe courte, et l'installation de SPIP — le
+# vrai coût du parcours — n'a lieu qu'une fois.
+#
+# Ce que ça ne peut pas atteindre, et qu'il faut savoir : le tout premier
+# commit du dépôt déclare déjà `schema="1.0.6"` pour la tour et `1.0.5` pour
+# l'agent. Le code qui créait les schémas antérieurs n'a jamais existé ici, et
+# leurs branches resteront donc hors de portée de ce harnais — cinq pour la
+# tour, quatre pour l'agent. On ne prétend pas les couvrir.
+plugin_candidats_par_schema() {
+	local prefixe="$1" c d s
 	command -v git >/dev/null 2>&1 || return 0
 	git -C "$RACINE" rev-parse --git-dir >/dev/null 2>&1 || return 0
-	for c in $(git -C "$RACINE" log --format=%H -300 -- plugins/ 2>/dev/null); do
+	for c in $(git -C "$RACINE" log --format=%H -400 -- plugins/ 2>/dev/null); do
 		d="$(git -C "$RACINE" ls-tree --name-only "$c" plugins/ 2>/dev/null \
 			| grep -E "^plugins/$prefixe-[0-9]" | sort -V | tail -1)"
 		[ -n "$d" ] || continue
 		s="$(git -C "$RACINE" show "$c:$d/paquet.xml" 2>/dev/null \
 			| grep -o 'schema="[^"]*"' | cut -d'"' -f2)"
 		[ -n "$s" ] || continue
-		if [ "$s" != "$courant" ]; then
-			echo "$(basename "$d")@$c"
-			return 0
-		fi
-	done
+		echo "$s|$(basename "$d")|$c"
+	done | sort -u -t'|' -k1,1V
+}
+
+# Le nombre de branches de migration qu'une montée de $1 à $2 traverse, lu dans
+# les déclarations du plugin et jamais écrit à la main.
+branches_traversees() {
+	local fichier="$1" depart="$2" cible="$3"
+	grep -oE "\\\$maj\['[0-9.]+'\]" "$fichier" 2>/dev/null \
+		| grep -oE "[0-9]+\.[0-9]+\.[0-9]+" \
+		| while read -r v; do
+			php -r "exit(version_compare('$v', '$depart', '>') && version_compare('$v', '$cible', '<=') ? 0 : 1);" \
+				&& echo "$v"
+		done | wc -l | tr -d ' '
 }
 
 schema_declare() {
@@ -90,27 +111,29 @@ fi
 mkdir -p "$SITE/plugins" "$SITE/config/bases"
 # Les dossiers portent leur version : on les prend au glob plutôt que de
 # figer un numéro que la prochaine montée de version démentirait.
-# On pose d'abord, quand elle existe, une version à schéma plus ancien : c'est
-# elle qui crée les tables dans leur forme d'avant, seul état où une migration
-# ait quelque chose à faire. La version du jour arrive juste après l'activation.
-MIGRATION_DEPART=""
+# On pose d'abord la version au schéma le plus ancien qu'on sache installer :
+# une montée depuis elle joue **toutes** les branches intermédiaires. La liste
+# ordonnée est écrite à côté, parce que le candidat le plus ancien peut très
+# bien ne plus s'installer sur un SPIP récent — on le saura seulement une fois
+# SPIP en place, et on reculera alors d'un cran.
 for prefixe in tourdecontrole tourdecontrole_agent; do
 	dossier_courant="$(basename "$(ls -d "$RACINE"/plugins/$prefixe-* | sort -V | tail -1)")"
 	schema_courant="$(schema_declare "$RACINE/plugins/$dossier_courant")"
-	trouve="$(plugin_version_a_schema_anterieur "$prefixe" "$schema_courant")"
-	if [ -n "$trouve" ]; then
-		ancien="${trouve%@*}"; commit="${trouve#*@}"
+	echo "$schema_courant" > "$TRAVAIL/schema-cible-$prefixe.txt"
+	plugin_candidats_par_schema "$prefixe" \
+		| awk -F'|' -v cible="$schema_courant" '$1 != cible' > "$TRAVAIL/candidats-$prefixe.txt"
+	premier="$(head -1 "$TRAVAIL/candidats-$prefixe.txt")"
+	if [ -n "$premier" ]; then
+		ancien="$(echo "$premier" | cut -d'|' -f2)"
+		commit="$(echo "$premier" | cut -d'|' -f3)"
 		# Sans `--strip-components` : l'archive porte déjà le chemin
 		# `plugins/<dossier>`, et le dépouiller ferait atterrir le plugin à la
 		# racine du site. Mesuré : le schéma de départ ressortait vide.
 		git -C "$RACINE" archive "$commit" "plugins/$ancien" | tar -x -C "$SITE"
-		schema_ancien="$(schema_declare "$SITE/plugins/$ancien")"
-		echo "   $prefixe : départ en $ancien (schéma $schema_ancien → $schema_courant)"
-		MIGRATION_DEPART="$MIGRATION_DEPART$prefixe=$ancien:$schema_ancien:$schema_courant "
+		echo "   $prefixe : départ visé en $ancien (schéma $(echo "$premier" | cut -d'|' -f1) → $schema_courant)"
 	else
 		cp -a "$RACINE/plugins/$dossier_courant" "$SITE/plugins/"
 		echo "   $prefixe : aucune version à schéma plus ancien — aucune migration à jouer"
-		MIGRATION_DEPART="$MIGRATION_DEPART$prefixe=:$schema_courant:$schema_courant "
 	fi
 done
 chmod -R 777 "$SITE/tmp" "$SITE/local" "$SITE/config" "$SITE/IMG" "$SITE/plugins" 2>/dev/null
@@ -291,8 +314,58 @@ lire_schema() {
 	echo "$sortie"
 }
 
+# La marche par candidats. Le plus ancien peut ne plus s'installer sur un SPIP
+# récent : on ne le sait qu'ici, SPIP en place. Le critère n'est pas « le
+# plugin est actif » — il peut l'être sans que ses tables aient été créées —
+# mais **la meta de version de schéma, écrite par l'installation elle-même**.
+MIGRATION_DEPART=""
+for prefixe in tourdecontrole tourdecontrole_agent; do
+	cible="$(cat "$TRAVAIL/schema-cible-$prefixe.txt" 2>/dev/null)"
+	retenu=""
+	rang=0
+	while IFS='|' read -r schema dossier commit; do
+		[ -n "$dossier" ] || continue
+		rang=$((rang + 1))
+		[ "$rang" -gt 6 ] && break
+		if [ ! -d "$SITE/plugins/$dossier" ]; then
+			git -C "$RACINE" archive "$commit" "plugins/$dossier" | tar -x -C "$SITE"
+		fi
+		lire_schema "$BASE/zz-activer.php" >/dev/null 2>&1
+		curl -s --noproxy '*' "$BASE/zz-activer.php" >/dev/null 2>&1
+		lu="$(lire_schema "$BASE/zz-schema.php" | grep -E "^$prefixe=" | cut -d= -f2)"
+		if [ "$lu" = "$schema" ]; then
+			retenu="$dossier|$schema"
+			echo "   $prefixe : retenu $dossier (schéma $schema → $cible)"
+			break
+		fi
+		echo "   $prefixe : $dossier ne s'installe pas ici (meta lue « ${lu:-vide} ») — candidat suivant"
+		rm -rf "$SITE/plugins/$dossier"
+	done < "$TRAVAIL/candidats-$prefixe.txt"
+	if [ -n "$retenu" ]; then
+		MIGRATION_DEPART="$MIGRATION_DEPART$prefixe=${retenu%|*}:${retenu#*|}:$cible "
+	else
+		# Aucun candidat ne tient : on repart de la version du jour, et le
+		# contrôle le dira au lieu de passer au vert sans sujet.
+		cp -a "$RACINE"/plugins/$prefixe-* "$SITE/plugins/" 2>/dev/null
+		MIGRATION_DEPART="$MIGRATION_DEPART$prefixe=::$cible "
+		echo "   $prefixe : aucun candidat installable — aucune migration à jouer"
+	fi
+done
+
 MIGRATION_AVANT="$(lire_schema "$BASE/zz-schema.php" | grep -E '^tourdecontrole' | tr '\n' ' ')"
 echo "   avant : $MIGRATION_AVANT"
+# Le nombre de branches que la montée va traverser, lu dans les déclarations.
+MIGRATION_BRANCHES=""
+for entree in $MIGRATION_DEPART; do
+	prefixe="${entree%%=*}"; reste="${entree#*=}"
+	depart="$(echo "$reste" | cut -d: -f2)"; cible="$(echo "$reste" | cut -d: -f3)"
+	fichier="$RACINE/plugins/$(basename "$(ls -d "$RACINE"/plugins/$prefixe-* | sort -V | tail -1)")/${prefixe}_administrations.php"
+	n=0
+	[ -n "$depart" ] && n="$(branches_traversees "$fichier" "$depart" "$cible")"
+	MIGRATION_BRANCHES="$MIGRATION_BRANCHES$prefixe=$n "
+	echo "   $prefixe : $n branche(s) de migration à traverser"
+done
+export MIGRATION_BRANCHES
 
 # La version du jour arrive **à côté** de l'ancienne, comme le veut la
 # convention des dossiers versionnés, et SPIP retient la plus élevée.

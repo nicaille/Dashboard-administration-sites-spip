@@ -179,6 +179,7 @@ const depart = Object.fromEntries(
 
 const schemaAvant = litSchema(process.env.MIGRATION_SCHEMA_AVANT);
 const schemaApres = litSchema(process.env.MIGRATION_SCHEMA_APRES);
+const branches = litSchema(process.env.MIGRATION_BRANCHES);
 
 let migrationsJouees = 0;
 for (const [prefixe, d] of Object.entries(depart)) {
@@ -200,6 +201,13 @@ for (const [prefixe, d] of Object.entries(depart)) {
 		schemaApres[prefixe] === d.cible, `meta lue : ${schemaApres[prefixe] ?? '(aucune)'}`);
 	dit(`${prefixe} : le schéma a réellement bougé`,
 		schemaAvant[prefixe] !== schemaApres[prefixe], `${schemaAvant[prefixe]} → ${schemaApres[prefixe]}`);
+	/* Et combien de branches la montée traverse. Sans ce décompte, le jour où
+	   la marche par candidats retomberait sur l'avant-dernier schéma, la passe
+	   redeviendrait courte sans que rien ne le dise — un test qui perd son
+	   sujet ne l'annonce jamais. Un plancher, pas une égalité : le nombre
+	   grandit à chaque migration ajoutée. */
+	dit(`${prefixe} : la montée traverse plus d’une branche`,
+		Number(branches[prefixe] || 0) >= 2, `${branches[prefixe] || 0} branche(s)`);
 }
 
 dit('au moins une migration a été jouée', migrationsJouees >= 1,
