@@ -527,10 +527,50 @@ migration dans le dépôt lui-même, c'est un instant où un `git push` malheure
 livre au parc la régression qu'on cherchait à prévenir. Le clone sous bac à
 sable garde l'historique, donc la découverte de version, et ne risque rien.
 
-Ce qui reste découvert, pour ne pas lui prêter plus qu'il ne fait : **une seule
-branche est jouée**, la plus récente. Les seize autres attendent une passe
-profonde partant d'une version nettement plus ancienne — plus lente, et toutes
-les vieilles versions ne s'installent plus forcément sur un SPIP 4.4.
+**La passe est profonde, et sa profondeur se mesure.** On ne part pas de la
+dernière version à schéma différent mais de **la plus ancienne qu'on sache
+installer** : une montée depuis le schéma le plus bas joue toutes les branches
+intermédiaires, la plus récente comprise. La passe profonde subsume donc la
+passe courte, et l'installation de SPIP — le vrai coût du parcours — n'a lieu
+qu'une fois. Mesuré : `tourdecontrole-1.0.23`, schéma 1.0.6, **huit branches
+traversées** au lieu d'une.
+
+La marche se fait par candidats, du plus ancien au plus récent : une version de
+septembre peut très bien ne plus s'installer sur un SPIP 4.4, et on ne le sait
+qu'une fois SPIP en place. Le critère de réussite n'est pas « le plugin est
+actif » — il peut l'être sans que ses tables aient été créées — mais **la meta
+de version de schéma, écrite par l'installation elle-même**.
+
+Un décompte de branches accompagne le tout, lu dans les déclarations et jamais
+écrit à la main, avec un contrôle qui exige qu'il y en ait **plus d'une**. Sans
+lui, le jour où la marche retomberait sur l'avant-dernier schéma, la passe
+redeviendrait courte sans que rien ne le dise.
+
+**Neuf branches restent hors d'atteinte, et aucun travail sur le harnais n'y
+changera rien** : le tout premier commit du dépôt déclare déjà `schema="1.0.6"`
+pour la tour et `1.0.5` pour l'agent. Le code qui créait les schémas antérieurs
+n'a jamais existé ici. On ne prétend pas les couvrir.
+
+**Ce que deux mutations, mises côte à côte, apprennent sur la sensibilité du
+harnais** — et c'est plus instructif que l'une ou l'autre prise seule :
+
+| Branche vidée | Détectée ? | Pourquoi |
+|---|---|---|
+| la dernière (`1.0.14`) | **oui**, colonne nommée | rien après elle pour réparer |
+| une du milieu (`1.0.10`) | non, 538 / 538 des deux côtés | la suivante rattrape |
+
+Ce n'est pas une faiblesse du harnais mais **une propriété du plugin** : toutes
+ses branches appellent `tourdecontrole_creer_tables()`, donc elles sont
+idempotentes et une branche sautée est réparée par la suivante. Le harnais
+attrape **un état final faux**, pas une branche intermédiaire manquante — et
+c'est exactement ce qui compte, puisque c'est l'état final qui atteint les
+sites. La régression de la 1.0.46 était de ce type.
+
+Corollaire à garder en tête en ajoutant une migration : **le jour où une branche
+fera autre chose qu'un `creer_tables`** — une correction de données, une
+suppression de colonne —, elle cessera d'être rattrapable, et son absence
+deviendra détectable. C'est aussi le jour où l'ordre des branches comptera
+vraiment.
 
 ## La tour a son propre avis, et le confronte
 
